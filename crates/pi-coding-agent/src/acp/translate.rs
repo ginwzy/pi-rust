@@ -26,9 +26,10 @@ pub fn prompt_to_pi_message(blocks: &[ContentBlock]) -> (String, Vec<pi_ai::Cont
         match block {
             ContentBlock::Text(text) => message.push_str(&text.text),
             ContentBlock::ResourceLink(link) => message.push_str(&format!("\n[Context] {}", link.uri)),
-            ContentBlock::Image(image) => {
-                images.push(pi_ai::ContentBlock::Image { data: image.data.clone(), mime_type: image.mime_type.clone() })
-            }
+            ContentBlock::Image(image) => images.push(pi_ai::ContentBlock::Image {
+                data: image.data.clone().into(),
+                mime_type: image.mime_type.clone(),
+            }),
             ContentBlock::Resource(resource) => match &resource.resource {
                 EmbeddedResourceResource::TextResourceContents(text) => {
                     let mime = text.mime_type.as_deref().unwrap_or("text/plain");

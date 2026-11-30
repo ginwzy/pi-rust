@@ -86,14 +86,15 @@ impl ModelRuntime {
             return providers;
         }
         let configs = registry.auth_configs();
-        let physical: HashSet<&str> = registry
-            .all_models()
-            .filter(|model| !is_virtual_model(model))
-            .map(|model| model.provider.as_str())
-            .collect();
         providers
             .into_iter()
-            .filter(|provider| !physical.contains(provider.as_str()) && !configs.contains_key(provider))
+            .filter(|provider| {
+                !configs.contains_key(provider)
+                    && !registry
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.provider() == provider && !is_virtual_model(entry.arc()))
+            })
             .collect()
     }
 

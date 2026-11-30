@@ -185,7 +185,7 @@ impl AgentSession {
         if let Some(refreshed) = self.model_runtime().get_model(&model.provider, &model.id)
             && refreshed != model
         {
-            self.agent.update_state(|state| state.model = refreshed);
+            self.agent.set_model(refreshed);
         }
     }
 

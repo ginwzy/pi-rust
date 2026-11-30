@@ -3,15 +3,19 @@
 
 use std::collections::BTreeMap;
 
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
-use super::convert::{ConvertOptions, convert_messages, responses_tool_support};
+use super::convert::{ConvertOptions, responses_tool_support, visit_items};
 use crate::provider_options::ReasoningSummary;
 use crate::providers::common::{compat_bool, compat_str};
 use crate::providers::constrained_sampling::{
     ResponsesToolOptions, convert_responses_tools, grammar_tool_input_properties,
 };
 use crate::registry::{CacheRetention, StreamOptions};
+use crate::request::RequestBody;
+use crate::request::upload::stream::{Body, Measure};
 use crate::simple_options::{
     MappedLevel, clamp_max_tokens_to_context, clamp_openai_prompt_cache_key, clamp_thinking_level,
     mapped_thinking_level, provider_thinking_value, resolve_cache_retention, resolve_sampling_params,
@@ -25,6 +29,7 @@ const MIN_OUTPUT_TOKENS: u64 = 16;
 const CONFIGURATION_UPDATE_REQUEST_EFFORT: &str = "medium";
 
 /// Resolved `OpenAIResponsesCompat` flags with upstream defaults.
+#[derive(Clone)]
 pub(crate) struct Compat {
     pub supports_mid_convo_system_messages: bool,
     pub session_affinity_format: String,
@@ -95,6 +100,72 @@ pub(crate) fn build_body(
     compat: &Compat,
     grammar: &BTreeMap<String, String>,
 ) -> Result<Value, String> {
+    serialize_body(model, messages, options, compat, grammar, serde_json::value::Serializer)
+}
+
+pub(super) fn outgoing_body(
+    model: &Model,
+    messages: &[Message],
+    options: &StreamOptions,
+    compat: &Compat,
+    grammar: &BTreeMap<String, String>,
+) -> Result<RequestBody, String> {
+    if options.on_payload.is_some() {
+        return build_body(model, messages, options, compat, grammar).map(RequestBody::Json);
+    }
+    if options.stream_upload {
+        let retention = resolve_cache_retention(options.cache_retention, &options.env);
+        let frozen = StreamOptions { cache_retention: Some(retention), ..options.clone() };
+        let mut measure = Measure::new(&options.cancel);
+        serialize_body(model, messages, &frozen, compat, grammar, &mut serde_json::Serializer::new(&mut measure))?;
+        return Ok(match measure.finish() {
+            Ok(bytes) => RequestBody::Encoded(bytes),
+            Err(length) => {
+                let (model, messages, compat, grammar) =
+                    (model.clone(), messages.to_vec(), compat.clone(), grammar.clone());
+                RequestBody::Streaming(Body::new(length, move |writer| {
+                    serialize_body(
+                        &model,
+                        &messages,
+                        &frozen,
+                        &compat,
+                        &grammar,
+                        &mut serde_json::Serializer::new(writer),
+                    )
+                }))
+            }
+        });
+    }
+    let mut bytes = crate::request::upload::Encoder::new(options.map_upload, &options.cancel);
+    serialize_body(model, messages, options, compat, grammar, &mut serde_json::Serializer::new(&mut bytes))?;
+    bytes.finish().map(RequestBody::Encoded).map_err(|error| error.to_string())
+}
+
+struct Input<'a> {
+    model: &'a Model,
+    messages: &'a [Message],
+    options: &'a ConvertOptions,
+}
+
+impl Serialize for Input<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(None)?;
+        visit_items(self.model, self.messages, self.options, |item| {
+            sequence.serialize_element(&item).map_err(|error| error.to_string())
+        })
+        .map_err(S::Error::custom)?;
+        sequence.end()
+    }
+}
+
+fn serialize_body<S: Serializer>(
+    model: &Model,
+    messages: &[Message],
+    options: &StreamOptions,
+    compat: &Compat,
+    grammar: &BTreeMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, String> {
     let support = responses_tool_support(
         compat.supports_mid_convo_system_messages,
         compat.supports_additional_tools,
@@ -117,9 +188,22 @@ pub(crate) fn build_body(
     };
     let retention = resolve_cache_retention(options.cache_retention, &options.env);
     let omit_unsupported = chatgpt_sign_in(model, options);
+    let effort = reasoning_effort(model, options);
+    let summary = options.reasoning_summary.map_or("auto", ReasoningSummary::as_str);
+    let summary_only = effort.is_none() && options.reasoning_summary.is_some();
+    let level = effort.or(summary_only.then_some(ThinkingLevel::Medium)).unwrap_or(ThinkingLevel::Off);
+    let mut sampling = resolve_sampling_params(model, level, options.sampling_params.as_ref()).unwrap_or_default();
+    let mut object = serializer.serialize_map(None).map_err(|error| error.to_string())?;
+    let model_field = sampling.shift_remove("model").unwrap_or_else(|| json!(model.id));
+    object.serialize_entry("model", &model_field).map_err(|error| error.to_string())?;
+    if let Some(overridden) = sampling.shift_remove("input") {
+        visit_items(model, messages, &convert, |_| Ok(()))?;
+        object.serialize_entry("input", &overridden)
+    } else {
+        object.serialize_entry("input", &Input { model, messages, options: &convert })
+    }
+    .map_err(|error| error.to_string())?;
     let mut body = Map::new();
-    body.insert("model".into(), json!(model.id));
-    body.insert("input".into(), Value::Array(convert_messages(model, messages, &convert)?));
     body.insert("stream".into(), json!(true));
     if let (Some(session), false) = (&options.session_id, retention == CacheRetention::None) {
         body.insert("prompt_cache_key".into(), json!(clamp_openai_prompt_cache_key(session)));
@@ -152,9 +236,6 @@ pub(crate) fn build_body(
     if let Some(choice) = &options.tool_choice {
         body.insert("tool_choice".into(), json!(choice));
     }
-    let effort = reasoning_effort(model, options);
-    let summary = options.reasoning_summary.map_or("auto", ReasoningSummary::as_str);
-    let summary_only = effort.is_none() && options.reasoning_summary.is_some();
     if model.reasoning {
         match effort {
             Some(level) => {
@@ -184,11 +265,11 @@ pub(crate) fn build_body(
             body.insert("include".into(), json!(["reasoning.encrypted_content"]));
         }
     }
-    let level = effort.or(summary_only.then_some(ThinkingLevel::Medium)).unwrap_or(ThinkingLevel::Off);
-    if let Some(sampling) = resolve_sampling_params(model, level, options.sampling_params.as_ref()) {
-        body.extend(sampling);
+    body.extend(sampling);
+    for (name, value) in body {
+        object.serialize_entry(&name, &value).map_err(|error| error.to_string())?;
     }
-    Ok(Value::Object(body))
+    object.end().map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

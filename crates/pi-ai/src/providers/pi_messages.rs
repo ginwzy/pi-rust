@@ -53,7 +53,7 @@ impl ApiProvider for PiMessages {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err((String::new(), Vec::new())),
-                result = run(&sender, &model, &options, &request) => result,
+                result = run(&sender, &model, &options, request) => result,
             };
             match result {
                 _ if cancel.is_cancelled() => {
@@ -117,11 +117,12 @@ async fn run(
     sender: &EventSender,
     model: &Model,
     options: &StreamOptions,
-    request: &HttpRequest,
+    request: HttpRequest,
 ) -> Result<(), Failure> {
     let config = SendConfig { max_retries: 0, timeout: None, report: ResponseReport::Always };
+    let url = request.url.clone();
     let response =
-        send(request, model, options, &config).await.map_err(|error| response_failure(model, &request.url, error))?;
+        send(request, model, options, &config).await.map_err(|error| response_failure(model, &url, error))?;
     let mut converter = Converter::new(model);
     let mut events = std::pin::pin!(hooked_events(response, model, options));
     while let Some(event) = events.next().await {

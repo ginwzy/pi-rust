@@ -1,5 +1,9 @@
 use super::*;
 
+fn model_key(model: &Model) -> (&str, &str, &str) {
+    (&model.provider, &model.id, model.model_type.as_deref().unwrap_or("chat"))
+}
+
 #[test]
 fn registry_overrides_copy_only_changed_models() {
     let mut registry = ModelRegistry::builtin();

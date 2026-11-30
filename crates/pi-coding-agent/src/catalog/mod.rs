@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pi_ai::Model;
-use pi_ai::models::{ModelRegistry, ModelsFileError};
+use pi_ai::models::{CatalogEntry, ModelRegistry, ModelsFileError};
 
 pub use personalized::{Personalize, PersonalizedCatalog, account_model_list};
 pub use radius::{RADIUS_PROVIDER_ID, RadiusCatalog, RadiusProviderConfig, radius_providers_in_models_json};
@@ -34,17 +34,22 @@ pub use update::{
 /// Bundled models with each catalog applied to its provider. Providers keep their bundled
 /// order; catalogs of providers without bundled models follow at the end.
 pub fn compose_catalog(builtin: &[Arc<Model>], catalogs: &[Arc<dyn DynamicCatalog>]) -> Vec<Arc<Model>> {
+    let entries: Vec<_> = builtin.iter().cloned().map(CatalogEntry::from).collect();
+    compose_entries(&entries, catalogs).iter().map(|entry| entry.arc().clone()).collect()
+}
+
+fn compose_entries(builtin: &[CatalogEntry], catalogs: &[Arc<dyn DynamicCatalog>]) -> Vec<CatalogEntry> {
     let mut composed = Vec::with_capacity(builtin.len());
     let mut done: HashSet<&str> = HashSet::new();
     for model in builtin {
-        let provider = model.provider.as_str();
+        let provider = model.provider();
         if done.contains(provider) {
             continue;
         }
         match catalogs.iter().find(|catalog| catalog.provider_id() == provider) {
             Some(catalog) => {
-                let own = builtin.iter().filter(|model| model.provider == provider).cloned().collect();
-                composed.extend(catalog.compose(own));
+                let own = builtin.iter().filter(|entry| entry.provider() == provider).cloned().collect();
+                composed.extend(catalog.compose_entries(own));
                 done.insert(provider);
             }
             None => composed.push(model.clone()),
@@ -52,7 +57,7 @@ pub fn compose_catalog(builtin: &[Arc<Model>], catalogs: &[Arc<dyn DynamicCatalo
     }
     for catalog in catalogs {
         if done.insert(catalog.provider_id()) {
-            composed.extend(catalog.compose(Vec::new()));
+            composed.extend(catalog.compose_entries(Vec::new()));
         }
     }
     composed
@@ -65,7 +70,15 @@ pub fn build_registry(
     catalogs: &[Arc<dyn DynamicCatalog>],
     models_json: Option<&Path>,
 ) -> (ModelRegistry, Option<ModelsFileError>) {
-    let mut registry = ModelRegistry::from_models(compose_catalog(builtin, catalogs));
+    build_entries(&builtin.iter().cloned().map(CatalogEntry::from).collect::<Vec<_>>(), catalogs, models_json)
+}
+
+pub(crate) fn build_entries(
+    builtin: &[CatalogEntry],
+    catalogs: &[Arc<dyn DynamicCatalog>],
+    models_json: Option<&Path>,
+) -> (ModelRegistry, Option<ModelsFileError>) {
+    let mut registry = ModelRegistry::from_entries(compose_entries(builtin, catalogs));
     let error = models_json.and_then(|path| registry.apply_models_file(path).err());
     (registry, error)
 }

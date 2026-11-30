@@ -321,9 +321,27 @@ pub(crate) fn write_lines(
 }
 
 pub(crate) fn append_line(path: &Path, entry: &Entry) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    if let Some(raw) = entry.ordered_bytes()? {
+        use std::io::IoSlice;
+
+        let mut file = options.open(path)?;
+        let mut fragments = [IoSlice::new(raw), IoSlice::new(b"\n")];
+        let mut remaining = fragments.as_mut_slice();
+        while !remaining.is_empty() {
+            match file.write_vectored(remaining) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(count) => IoSlice::advance_slices(&mut remaining, count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        return Ok(());
+    }
     let mut line = entry.to_json_line();
     line.push('\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())?;
+    options.open(path)?.write_all(line.as_bytes())?;
     Ok(())
 }

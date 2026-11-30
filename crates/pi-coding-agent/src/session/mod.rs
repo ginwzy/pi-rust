@@ -8,6 +8,7 @@ pub mod context;
 pub mod entry;
 pub mod ids;
 pub mod listing;
+mod pages;
 pub mod search;
 pub mod storage;
 pub mod tree;
@@ -17,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use pi_ai::{SystemMessage, ThinkingLevel};
+use pi_ai::{Message, SystemMessage, ThinkingLevel};
 use serde_json::Value;
 
 pub use self::append::NewCompaction;
@@ -29,11 +30,12 @@ pub use self::context::{
 };
 pub use self::entry::{
     BranchSummaryEntry, CURRENT_SESSION_VERSION, CompactionEntry, ContextReplacement, CustomMessageEntry, Entry,
-    EntryData, FileEntry, SessionHeader, UsageEntry,
+    EntryData, FileEntry, PagedHistory, SessionHeader, UsageEntry,
 };
 use self::ids::resolve_path;
 pub use self::ids::{assert_valid_session_id, format_iso, iso_timestamp, parse_iso, uuid_v7};
 pub use self::listing::{ResolvedSession, SessionInfo, list_sessions};
+pub use self::pages::MapPages;
 use self::storage::{Loaded, StoredHeader, append_line, header_from_raw, load_history, write_lines};
 pub use self::storage::{
     find_most_recent_session, load_entries_from_file, migrate_session_entries, parse_session_entries,
@@ -63,6 +65,7 @@ pub struct SessionManager {
     flushed: bool,
     header: StoredHeader,
     entries: Vec<Entry>,
+    paged_entries: usize,
     by_id: HashMap<String, usize>,
     /// Target id to `(label, timestamp of the label change)`.
     labels: HashMap<String, (String, String)>,
@@ -91,6 +94,7 @@ impl SessionManager {
             flushed: false,
             header: StoredHeader::Native(SessionHeader::default()),
             entries: Vec::new(),
+            paged_entries: 0,
             by_id: HashMap::new(),
             labels: HashMap::new(),
             leaf: None,
@@ -271,6 +275,7 @@ impl SessionManager {
         };
         self.header = StoredHeader::Native(header);
         self.entries.clear();
+        self.paged_entries = 0;
         self.by_id.clear();
         self.labels.clear();
         self.leaf = None;
@@ -312,7 +317,9 @@ impl SessionManager {
         self.invalidate_projection();
         self.by_id.clear();
         self.leaf = None;
+        self.paged_entries = 0;
         for (index, entry) in self.entries.iter().enumerate() {
+            self.paged_entries += usize::from(entry.is_paged());
             self.by_id.insert(entry.id().to_string(), index);
             self.leaf = Some(entry.id().to_string());
         }
@@ -386,19 +393,25 @@ impl SessionManager {
     }
 
     pub(crate) fn append_entry(&mut self, entry: Entry) -> anyhow::Result<String> {
+        let id = self.publish_entry(entry);
+        self.persist_entry(self.entries.len() - 1)?;
+        Ok(id)
+    }
+
+    fn publish_entry(&mut self, entry: Entry) -> String {
         let id = entry.id().to_string();
         let index = self.entries.len();
         let previous = self.by_id.insert(id.clone(), index);
         self.bump_revision();
         if previous.is_none()
-            && let Some(cached) = self.projection.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && let Some(cached) = self.projection.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
         {
             cached.append(self.revision, &entry, index);
         }
+        self.paged_entries += usize::from(entry.is_paged());
         self.entries.push(entry);
         self.leaf = Some(id.clone());
-        self.persist_entry(self.entries.len() - 1)?;
-        Ok(id)
+        id
     }
 
     pub(crate) fn new_entry_id(&self) -> String {
@@ -470,6 +483,11 @@ impl SessionManager {
         self.entries.len()
     }
 
+    /// Whether any stored bodies belong to a sealed restore snapshot.
+    pub fn has_paged_history(&self) -> bool {
+        self.paged_entries != 0
+    }
+
     pub fn leaf_id(&self) -> Option<&str> {
         self.leaf.as_deref()
     }
@@ -485,7 +503,7 @@ impl SessionManager {
 
     fn invalidate_projection(&mut self) {
         self.bump_revision();
-        *self.projection.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.projection = ProjectionCache::default();
     }
 
     fn with_projection<R>(&self, use_cache: impl FnOnce(&CachedProjection) -> R) -> R {
@@ -495,7 +513,7 @@ impl SessionManager {
                 self.get_branch(None),
                 self.revision,
                 self.leaf.clone(),
-                &self.by_id,
+                |entry| self.by_id[entry.id()],
                 cache.as_ref(),
             ));
         }
@@ -518,6 +536,7 @@ impl SessionManager {
         let previous = &self.entries[index];
         anyhow::ensure!(entry.parent_id() == previous.parent_id(), "Cannot change the parent of a stored entry");
         let labels_changed = entry.kind() == "label" || previous.kind() == "label";
+        self.paged_entries = self.paged_entries - usize::from(previous.is_paged()) + usize::from(entry.is_paged());
         self.entries[index] = entry;
         self.bump_revision();
         if labels_changed {
@@ -576,6 +595,33 @@ impl SessionManager {
     /// The finalized model context for the current leaf.
     pub fn build_session_context(&self) -> SessionContext {
         self.with_projection(|cached| cached.context.clone())
+    }
+
+    /// Freeze this branch for the agent and share its first materialization with the manager.
+    pub(crate) fn restored_messages(&self) -> Box<dyn FnOnce() -> Vec<Message> + Send> {
+        if let Some(messages) = self.read_current_projection(|cached| cached.context.messages.clone()) {
+            return Box::new(move || messages);
+        }
+        let frozen: Vec<_> =
+            self.get_branch(None).into_iter().map(|entry| (self.by_id[entry.id()], entry.clone())).collect();
+        let revision = self.revision;
+        let leaf = self.leaf.clone();
+        let shared = self.projection.0.clone();
+        Box::new(move || {
+            let mut cache = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = cache.as_ref().filter(|cached| cached.revision == revision) {
+                return cached.context.messages.clone();
+            }
+            let path = frozen.iter().map(|(_, entry)| entry).collect();
+            if let Some(newer) = cache.as_ref().filter(|cached| cached.revision > revision) {
+                return newer.overlay(path).messages;
+            }
+            let indices: HashMap<_, _> = frozen.iter().map(|(index, entry)| (entry.id(), *index)).collect();
+            let restored = CachedProjection::rebuild(path, revision, leaf, |entry| indices[entry.id()], cache.as_ref());
+            let messages = restored.context.messages.clone();
+            *cache = Some(restored);
+            messages
+        })
     }
 
     pub(crate) fn project_overlay<'a>(&'a self, overlay: &'a [Entry]) -> SessionProjection<'a> {

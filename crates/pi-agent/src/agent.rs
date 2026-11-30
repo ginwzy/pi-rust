@@ -124,7 +124,7 @@ enum AnyListener {
 }
 
 struct Inner {
-    state: Mutex<AgentState>,
+    state: Mutex<StoredState>,
     hooks: Mutex<AgentHooks>,
     steering: Mutex<MessageQueue>,
     follow_up: Mutex<MessageQueue>,
@@ -132,6 +132,20 @@ struct Inner {
     next_listener: AtomicU64,
     run: Mutex<Option<CancellationToken>>,
     running: watch::Sender<bool>,
+}
+
+struct StoredState {
+    value: AgentState,
+    restore: Option<Box<dyn FnOnce() -> Vec<Message> + Send>>,
+}
+
+impl StoredState {
+    fn full(&mut self) -> &mut AgentState {
+        if let Some(restore) = self.restore.take() {
+            self.value.messages = restore();
+        }
+        &mut self.value
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -159,7 +173,7 @@ impl Agent {
         };
         Self {
             inner: Arc::new(Inner {
-                state: Mutex::new(state),
+                state: Mutex::new(StoredState { value: state, restore: None }),
                 hooks: Mutex::new(AgentHooks::default()),
                 steering: Mutex::new(MessageQueue::default()),
                 follow_up: Mutex::new(MessageQueue::default()),
@@ -169,6 +183,14 @@ impl Agent {
                 running: watch::channel(false).0,
             }),
         }
+    }
+
+    /// Restore a frozen transcript on first access to the full state or first run.
+    /// The loader runs under the state lock.
+    pub fn with_restored_messages(model: Model, restore: impl FnOnce() -> Vec<Message> + Send + 'static) -> Self {
+        let agent = Self::new(model);
+        lock(&agent.inner.state).restore = Some(Box::new(restore));
+        agent
     }
 
     /// An agent whose transcript carries the prompt and tool declarations, as upstream.
@@ -202,7 +224,8 @@ impl Agent {
             anyhow::bail!("Agent is already processing. Wait for completion before resetting.");
         }
         {
-            let mut state = lock(&self.inner.state);
+            let mut stored = lock(&self.inner.state);
+            let state = stored.full();
             let baseline = current_system_message(&state.messages);
             state.messages = baseline.map(Message::from).into_iter().collect();
             state.is_streaming = false;
@@ -216,12 +239,39 @@ impl Agent {
 
     /// A copy of the current state.
     pub fn state(&self) -> AgentState {
-        lock(&self.inner.state).clone()
+        lock(&self.inner.state).full().clone()
     }
 
     /// Change state between runs or from listeners; changes apply to the next request.
     pub fn update_state(&self, update: impl FnOnce(&mut AgentState)) {
-        update(&mut lock(&self.inner.state));
+        update(lock(&self.inner.state).full());
+    }
+
+    pub fn model(&self) -> Model {
+        lock(&self.inner.state).value.model.clone()
+    }
+
+    pub fn set_model(&self, model: Model) {
+        lock(&self.inner.state).value.model = model;
+    }
+
+    pub fn thinking_level(&self) -> ThinkingLevel {
+        lock(&self.inner.state).value.thinking_level
+    }
+
+    pub fn set_thinking_level(&self, level: ThinkingLevel) {
+        lock(&self.inner.state).value.thinking_level = level;
+    }
+
+    pub fn set_tools(&self, tools: Vec<SharedTool>) {
+        lock(&self.inner.state).value.tools = tools;
+    }
+
+    /// Install a complete transcript and discard its previous pending restore.
+    pub fn replace_messages(&self, messages: Vec<Message>) {
+        let mut stored = lock(&self.inner.state);
+        stored.restore = None;
+        stored.value.messages = messages;
     }
 
     pub fn set_hooks(&self, hooks: AgentHooks) {
@@ -360,7 +410,8 @@ impl Agent {
     /// Continue from the transcript; after an assistant message, queued input is used.
     pub async fn continue_run(&self) -> anyhow::Result<()> {
         let last_is_assistant = {
-            let state = lock(&self.inner.state);
+            let mut stored = lock(&self.inner.state);
+            let state = stored.full();
             if state.messages.iter().all(|message| matches!(message, Message::System(_))) {
                 anyhow::bail!("No messages to continue from");
             }
@@ -395,7 +446,8 @@ impl Agent {
         }
         let cancel = CancellationToken::new();
         *run = Some(cancel.clone());
-        let mut state = lock(&self.inner.state);
+        let mut stored = lock(&self.inner.state);
+        let state = &mut stored.value;
         state.is_streaming = true;
         state.streaming_message = None;
         state.error_message = None;
@@ -405,7 +457,8 @@ impl Agent {
 
     fn finish_run(&self) {
         {
-            let mut state = lock(&self.inner.state);
+            let mut stored = lock(&self.inner.state);
+            let state = &mut stored.value;
             state.is_streaming = false;
             state.streaming_message = None;
             state.pending_tool_calls.clear();
@@ -415,7 +468,7 @@ impl Agent {
     }
 
     fn snapshot(&self, skip_initial_steering_poll: bool) -> (AgentContext, AgentLoopConfig) {
-        let state = lock(&self.inner.state).clone();
+        let state = self.state();
         let hooks = lock(&self.inner.hooks).clone();
         let context = AgentContext { system_prompt: state.system_prompt, messages: state.messages, tools: state.tools };
         let steering = self.inner.clone();
@@ -469,7 +522,7 @@ impl Agent {
                 };
                 let event = match (event, replacement) {
                     (AgentEvent::MessageEnd { message }, Some(replaced)) if replaced.role() == message.role() => {
-                        if let Some(last) = lock(&inner.state).messages.last_mut() {
+                        if let Some(last) = lock(&inner.state).full().messages.last_mut() {
                             *last = replaced.clone();
                         }
                         AgentEvent::MessageEnd { message: replaced }
@@ -497,7 +550,8 @@ impl Agent {
 
 /// Reduce a loop event into the observable state before hooks and listeners see it.
 fn reduce(inner: &Inner, event: &AgentEvent) {
-    let mut state = lock(&inner.state);
+    let mut stored = lock(&inner.state);
+    let state = stored.full();
     match event {
         AgentEvent::MessageStart { message } | AgentEvent::MessageUpdate { message, .. } => {
             state.streaming_message = Some(message.clone());

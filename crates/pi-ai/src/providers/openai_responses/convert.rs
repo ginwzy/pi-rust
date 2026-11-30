@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::providers::common::{
-    compat_bool, data_url, has_images, sanitize_id, short_hash, take_chars, tool_result_text, transform_messages,
-};
+use super::item::Item;
+use crate::providers::common::{compat_bool, sanitize_id, short_hash, take_chars};
 use crate::providers::constrained_sampling::{ResponsesToolOptions, convert_responses_tools, grammar_tool_input};
+use crate::providers::transform::visit_transformed_messages;
 use crate::transcript::{
     TranscriptToolSupport, render_system_message_update, resolve_transcript, resolve_transcript_tools,
     system_message_text,
 };
-use crate::types::{AssistantMessage, ContentBlock, Message, Model, SystemMessage, UserContent};
+use crate::types::{AssistantMessage, ContentBlock, Message, Model, SystemMessage};
 
 /// Providers whose `call_id|item_id` tool call ids are replayed with their item id.
 const TOOL_CALL_PROVIDERS: &[&str] = &["openai", "openai-codex", "opencode"];
@@ -150,27 +150,44 @@ pub(crate) fn convert_messages(
     messages: &[Message],
     options: &ConvertOptions,
 ) -> Result<Vec<Value>, String> {
+    let mut items = Vec::new();
+    visit_items(model, messages, options, |item| {
+        items.push(item.into_value()?);
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+pub(super) fn visit_items(
+    model: &Model,
+    messages: &[Message],
+    options: &ConvertOptions,
+    mut emit: impl FnMut(Item<'_>) -> Result<(), String>,
+) -> Result<(), String> {
     let messages = resolve_transcript(messages.to_vec(), options.supports_mid_convo_system_messages);
     let providers = options.tool_call_providers;
     let normalize = |id: &str, source: &AssistantMessage| normalize_tool_call_id(model, providers, id, source);
-    let transformed = transform_messages(&messages, model, &normalize);
     let support = options.tool_support();
     let folded = resolve_transcript_tools(&messages, support).folded_system_messages;
     let mut notices = ToolNotices::default();
     let mut system_index = 0;
     let developer = model.reasoning && compat_bool(model, "supportsDeveloperRole") != Some(false);
     let instruction_role = if developer { "developer" } else { "system" };
-    let mut items = Vec::new();
     let mut message_index = 0;
-    for (source_index, message) in transformed.iter().enumerate() {
+    let mut next_index = 0;
+    visit_transformed_messages(&messages, model, &normalize, |message| -> Result<(), String> {
+        let source_index = next_index;
+        next_index += 1;
         let leading = source_index == 0 && matches!(message, Message::System(_));
-        match message {
+        match &message {
             Message::System(system) => {
                 let anchors = system_index >= folded;
                 system_index += 1;
                 if anchors {
                     let seed = format!("system:{message_index}");
-                    items.extend(tool_additions(system, &seed, support, instruction_role, options, &mut notices)?);
+                    for item in tool_additions(system, &seed, support, instruction_role, options, &mut notices)? {
+                        emit(Item::Json(item))?;
+                    }
                 }
                 if !leading || options.include_system_prompt {
                     let mut parts =
@@ -194,33 +211,29 @@ pub(crate) fn convert_messages(
                     parts.retain(|part| !part.is_empty());
                     let text = parts.join("\n\n");
                     if !text.is_empty() {
-                        items.push(json!({"role": instruction_role, "content": text}));
+                        emit(Item::Json(json!({"role": instruction_role, "content": text})))?;
                     }
                 }
             }
             Message::User(user) => {
-                let content: Vec<Value> = match &user.content {
-                    UserContent::Text(text) => vec![json!({"type": "input_text", "text": text})],
-                    UserContent::Blocks(blocks) => blocks.iter().filter_map(input_part).collect(),
-                };
-                if content.is_empty() {
-                    continue;
-                }
-                items.push(json!({"role": "user", "content": content}));
+                let Some(item) = Item::user(&user.content) else { return Ok(()) };
+                emit(item)?;
             }
             Message::Assistant(assistant) => {
                 let output = convert_assistant(model, assistant, message_index, options)?;
                 if output.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 let same_model =
                     assistant.provider == model.provider && assistant.api == model.api && assistant.model == model.id;
                 if let (Some(_), true, Some(level)) =
                     (&options.configuration_update_effort, same_model, &assistant.provider_thinking_level)
                 {
-                    items.push(configuration_update(level));
+                    emit(Item::Json(configuration_update(level)))?;
                 }
-                items.extend(output);
+                for item in output {
+                    emit(Item::Json(item))?;
+                }
             }
             Message::ToolResult(result) => {
                 let call_id = result.tool_call_id.split('|').next().unwrap_or_default();
@@ -229,20 +242,19 @@ pub(crate) fn convert_messages(
                 } else {
                     "function_call_output"
                 };
-                items.push(
-                    json!({"type": kind, "call_id": call_id, "output": tool_result_output(model, &result.content)}),
-                );
+                emit(Item::tool(kind, call_id, &result.content, model.supports_images()))?;
             }
-            Message::Custom(_) => continue,
+            Message::Custom(_) => return Ok(()),
         }
         if !leading {
             message_index += 1;
         }
-    }
+        Ok(())
+    })?;
     if let Some(effort) = &options.configuration_update_effort {
-        items.push(configuration_update(effort));
+        emit(Item::Json(configuration_update(effort)))?;
     }
-    Ok(items)
+    Ok(())
 }
 
 fn configuration_update(effort: &str) -> Value {
@@ -291,30 +303,6 @@ fn tool_additions(
             ])
         }
         TranscriptToolSupport::None => Ok(Vec::new()),
-    }
-}
-
-fn tool_result_output(model: &Model, content: &[ContentBlock]) -> Value {
-    let text = tool_result_text(content);
-    if !has_images(content) || !model.supports_images() {
-        let fallback = if has_images(content) { "(see attached image)" } else { "(no tool output)" };
-        return json!(if text.trim().is_empty() { fallback.to_string() } else { text });
-    }
-    let mut parts = Vec::new();
-    if !text.trim().is_empty() {
-        parts.push(json!({"type": "input_text", "text": text}));
-    }
-    parts.extend(content.iter().filter(|block| block.as_text().is_none()).filter_map(input_part));
-    Value::Array(parts)
-}
-
-fn input_part(block: &ContentBlock) -> Option<Value> {
-    match block {
-        ContentBlock::Text { text, .. } => Some(json!({"type": "input_text", "text": text})),
-        ContentBlock::Image { data, mime_type } => {
-            Some(json!({"type": "input_image", "detail": "auto", "image_url": data_url(mime_type, data)}))
-        }
-        _ => None,
     }
 }
 

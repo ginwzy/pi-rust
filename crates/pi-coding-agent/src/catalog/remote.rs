@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_ai::Model;
+use pi_ai::models::CatalogEntry;
 use serde_json::Value;
 
 use super::refresh::{DynamicCatalog, Persist, RefreshContext};
@@ -25,15 +26,25 @@ pub fn merge_models(baseline: Vec<Arc<Model>>, dynamic: &[Arc<Model>]) -> Vec<Ar
     if dynamic.is_empty() {
         return baseline;
     }
+    let baseline = baseline.into_iter().map(CatalogEntry::from).collect();
+    merge_entries(baseline, dynamic).iter().map(|entry| entry.arc().clone()).collect()
+}
+
+pub(super) fn merge_entries(baseline: Vec<CatalogEntry>, dynamic: &[Arc<Model>]) -> Vec<CatalogEntry> {
+    if dynamic.is_empty() {
+        return baseline;
+    }
     let mut merged = Vec::with_capacity(baseline.len() + dynamic.len());
     let mut index = HashMap::new();
-    for model in baseline.iter().chain(dynamic) {
-        let key = (model_type(model), model.id.as_str());
+    let bundled = baseline.iter().map(|entry| ((entry.kind(), entry.id()), entry.clone()));
+    let overlay =
+        dynamic.iter().map(|model| ((model_type(model), model.id.as_str()), CatalogEntry::from(model.clone())));
+    for (key, entry) in bundled.chain(overlay) {
         match index.get(&key) {
-            Some(&position) => merged[position] = model.clone(),
+            Some(&position) => merged[position] = entry,
             None => {
                 index.insert(key, merged.len());
-                merged.push(model.clone());
+                merged.push(entry);
             }
         }
     }
@@ -200,6 +211,10 @@ impl DynamicCatalog for RemoteCatalogOverlay {
 
     fn compose(&self, builtin: Vec<Arc<Model>>) -> Vec<Arc<Model>> {
         merge_models(builtin, &self.dynamic.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    fn compose_entries(&self, builtin: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+        merge_entries(builtin, &self.dynamic.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     async fn refresh(&self, context: &RefreshContext<'_>) -> anyhow::Result<()> {

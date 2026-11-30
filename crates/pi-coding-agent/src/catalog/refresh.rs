@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_ai::Model;
 use pi_ai::auth::{ApiKeyCredential, AuthOverrides, AuthResolver, Credential};
+use pi_ai::models::CatalogEntry;
 use tokio_util::sync::CancellationToken;
 
 use super::store::{ModelsStore, ModelsStoreEntry};
@@ -54,6 +55,14 @@ pub trait DynamicCatalog: Send + Sync {
 
     /// The provider's models of every type, given its built-in models.
     fn compose(&self, builtin: Vec<Arc<Model>>) -> Vec<Arc<Model>>;
+
+    /// Compose the indexed catalog. Existing implementations receive their provider's models.
+    fn compose_entries(&self, builtin: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+        self.compose(builtin.iter().map(|entry| entry.arc().clone()).collect())
+            .into_iter()
+            .map(CatalogEntry::from)
+            .collect()
+    }
 
     /// Restore `context.stored` and, when allowed, fetch a newer list. On failure the earlier
     /// list stays.

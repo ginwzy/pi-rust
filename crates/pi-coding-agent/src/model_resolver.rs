@@ -89,6 +89,10 @@ impl ModelCatalog for ModelRegistry {
         self.models().into_iter().cloned().collect()
     }
 
+    fn available_chat_models(&self) -> Vec<Model> {
+        self.available_models().into_iter().cloned().collect()
+    }
+
     fn has_configured_auth(&self, provider: &str) -> bool {
         self.has_api_key(provider)
     }

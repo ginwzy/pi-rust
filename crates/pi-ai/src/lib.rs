@@ -50,6 +50,7 @@ pub use registry::{
     stream_deferred, unregister_api_provider,
 };
 pub use request::RequestOptions;
+pub use request::upload::{MapUpload, UploadFile};
 pub use stream::{
     AssistantMessageEvent, AssistantMessageEventStream, EventSender, MessageBuilder, error_stream, event_channel,
 };

@@ -123,7 +123,9 @@ fn build_draft(manager: &SessionManager, overlay: &[Entry], draft: &Value) -> an
     let parent = overlay.last().map(Entry::id).or_else(|| manager.leaf_id());
     let pending = PendingEntry { id, parent };
     Ok(match draft["type"].as_str() {
-        Some("custom") => pending.custom(&text(draft, "customType"), optional(draft, "data")),
+        Some("custom") => {
+            pending.custom(&text(draft, "customType"), draft.get("data").filter(|data| !data.is_null()))?
+        }
         Some("custom_message") => pending.custom_message(
             &text(draft, "customType"),
             serde_json::from_value(draft["content"].clone())?,

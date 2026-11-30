@@ -331,7 +331,9 @@ impl ToolExecutionComponent {
             let index = self.images.len();
             let reused = previous
                 .get(index)
-                .filter(|old| old.data == *data && old.mime_type == *mime_type && old.width_cells == width_cells)
+                .filter(|old| {
+                    old.data == data.as_str() && old.mime_type == *mime_type && old.width_cells == width_cells
+                })
                 .map(|old| old.component.clone());
             let image = reused.unwrap_or_else(|| {
                 let theme =
@@ -340,7 +342,7 @@ impl ToolExecutionComponent {
                 component(Image::new(data, mime_type, theme, options, None))
             });
             self.images.push(ImageEntry {
-                data: data.clone(),
+                data: data.as_str().to_owned(),
                 mime_type: mime_type.clone(),
                 width_cells,
                 component: image,

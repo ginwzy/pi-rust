@@ -53,7 +53,7 @@ impl AgentSession {
             self.settings().set_default_model_and_provider(&model.provider, &model.id);
             self.add_persisted_default_to_scope(&model);
         }
-        self.agent.update_state(|state| state.model = model.clone());
+        self.agent.set_model(model.clone());
         self.model_selected.store(true, std::sync::atomic::Ordering::Relaxed);
         self.set_thinking_level(level, false);
         if !previous.is_some_and(|previous| models_are_equal(&previous, &model)) {
@@ -144,7 +144,7 @@ impl AgentSession {
     pub fn set_thinking_level(&self, level: ThinkingLevel, persist: bool) {
         let effective = self.clamp_thinking_level(level);
         let before = self.thinking_level();
-        self.agent.update_state(|state| state.thinking_level = effective);
+        self.agent.set_thinking_level(effective);
         if persist {
             self.settings().set_default_thinking_level(level);
         }

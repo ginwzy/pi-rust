@@ -1,11 +1,17 @@
 //! One provider HTTP request: header merging, the proxy-aware pooled client, a timeout
 //! until response headers, retries with server delays, and bounded error bodies.
 
+mod redirect;
+pub(crate) mod upload;
+
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -79,10 +85,74 @@ pub(crate) fn build_headers(
 
 /// A JSON POST request, before the payload hook runs.
 #[derive(Clone, Debug)]
-pub(crate) struct HttpRequest {
+pub(crate) struct HttpRequest<B = Value> {
     pub url: String,
     pub headers: HeaderMap,
-    pub body: Value,
+    pub body: B,
+}
+
+pub(crate) enum RequestBody {
+    Json(Value),
+    Encoded(tokio_util::bytes::Bytes),
+    Streaming(upload::stream::Body),
+}
+
+impl From<Value> for RequestBody {
+    fn from(body: Value) -> Self {
+        Self::Json(body)
+    }
+}
+
+impl RequestBody {
+    pub(crate) async fn apply_hook(
+        self,
+        hook: Option<&OnPayloadFn>,
+        model: &Model,
+        cancel: &CancellationToken,
+    ) -> Result<Self, String> {
+        let Some(hook) = hook else { return Ok(self) };
+        let json = match self {
+            Self::Json(body) => body,
+            Self::Encoded(bytes) => serde_json::from_slice(&bytes).expect("internally encoded JSON"),
+            Self::Streaming(_) => unreachable!("payload hooks receive the original JSON"),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("Request was aborted".into()),
+            body = apply_payload_hook(json, Some(hook), model) => Ok(Self::Json(body)),
+        }
+    }
+}
+
+struct OutgoingJson(Cell<Value>);
+
+impl Serialize for OutgoingJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.take() {
+            Value::Object(fields) => {
+                serializer.collect_map(fields.into_iter().map(|(key, value)| (key, Self(Cell::new(value)))))
+            }
+            Value::Array(items) => serializer.collect_seq(items.into_iter().map(|value| Self(Cell::new(value)))),
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
+impl<B: Into<RequestBody>> HttpRequest<B> {
+    fn encode(self, client: &reqwest::Client) -> Result<reqwest::Request, ProviderRequestError> {
+        let builder = client.post(self.url);
+        match self.body.into() {
+            RequestBody::Json(json) => builder.headers(self.headers).json(&OutgoingJson(Cell::new(json))),
+            RequestBody::Encoded(bytes) => {
+                let mut headers = self.headers;
+                headers.entry(reqwest::header::CONTENT_TYPE).or_insert(HeaderValue::from_static("application/json"));
+                builder.headers(headers).body(bytes)
+            }
+            RequestBody::Streaming(_) => unreachable!("streaming attempts create a body per request"),
+        }
+        .build()
+        .map_err(request_error)
+    }
 }
 
 /// How one request is sent and retried.
@@ -221,29 +291,40 @@ pub fn format_provider_error(error: &ProviderRequestError, prefix: Option<&str>)
 /// Send `request` once: apply the timeout and classify the response status.
 async fn send_once(
     client: &reqwest::Client,
-    request: &HttpRequest,
+    request: &Result<reqwest::Request, ProviderRequestError>,
     options: &SendOptions<'_>,
 ) -> Result<reqwest::Response, ProviderRequestError> {
-    let send = client.post(&request.url).headers(request.headers.clone()).json(&request.body).send();
+    let request = request.as_ref().map_err(Clone::clone)?.try_clone().expect("encoded JSON is replayable");
+    let send = client.execute(request);
     let result = match options.timeout_ms {
         Some(timeout) => tokio::time::timeout(Duration::from_millis(timeout), send)
             .await
             .map_err(|_| ProviderRequestError::transport(format!("Request timed out after {timeout}ms")))?,
         None => send.await,
     };
-    let response =
-        result.map_err(|error| ProviderRequestError::transport(format!("Request failed: {}", error_chain(&error))))?;
+    let response = result.map_err(request_error)?;
+    classify_response(response, options.label).await
+}
+
+async fn classify_response(
+    response: reqwest::Response,
+    label: Option<&str>,
+) -> Result<reqwest::Response, ProviderRequestError> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
     let headers = header_record(response.headers());
     let body = read_bounded(response).await;
-    let message = match options.label {
+    let message = match label {
         Some(label) => format!("{label} returned {}", status.as_u16()),
         None => http_error_message(status.as_u16(), &body),
     };
     Err(ProviderRequestError { status: Some(status.as_u16()), headers, message, body: Some(body), aborted: false })
+}
+
+fn request_error(error: reqwest::Error) -> ProviderRequestError {
+    ProviderRequestError::transport(format!("Request failed: {}", error_chain(&error)))
 }
 
 fn retry_options<'a>(options: &SendOptions<'a>) -> ProviderRetryOptions<'a> {
@@ -257,29 +338,39 @@ fn retry_options<'a>(options: &SendOptions<'a>) -> ProviderRetryOptions<'a> {
 
 /// Send `request` with retries and return the successful response once its headers arrive.
 pub(crate) async fn send_request(
-    request: &HttpRequest,
+    request: HttpRequest<impl Into<RequestBody>>,
     options: &SendOptions<'_>,
 ) -> Result<reqwest::Response, ProviderRequestError> {
     resolve_proxy_url(&request.url, options.env).map_err(ProviderRequestError::transport)?;
+    let HttpRequest { url, headers, body } = request;
+    let body = match body.into() {
+        RequestBody::Streaming(body) => return redirect::send(url, headers, body, options).await,
+        other => other,
+    };
     let client = client_for_env(options.env);
+    let attempt = async {
+        let encoded = HttpRequest { url, headers, body }.encode(&client);
+        retry_provider_request(|| send_once(&client, &encoded, options), retry_options(options)).await
+    };
     tokio::select! {
         biased;
         _ = options.cancel.cancelled() => Err(ProviderRequestError::aborted()),
-        result = retry_provider_request(|| send_once(&client, request, options), retry_options(options)) => result,
+        result = attempt => result,
     }
 }
 
 /// Send `request` and parse a JSON response body. The timeout and retries cover the body too.
 pub(crate) async fn post_json(
-    request: &HttpRequest,
+    request: HttpRequest,
     options: &SendOptions<'_>,
 ) -> Result<(ProviderResponse, Value), ProviderRequestError> {
     resolve_proxy_url(&request.url, options.env).map_err(ProviderRequestError::transport)?;
     let client = client_for_env(options.env);
     let untimed = SendOptions { timeout_ms: None, ..*options };
+    let encoded = LazyLock::new(|| request.encode(&client));
     let once = || async {
         let read = async {
-            let response = send_once(&client, request, &untimed).await?;
+            let response = send_once(&client, &encoded, &untimed).await?;
             let meta = provider_response(&response);
             let text = response
                 .text()
@@ -306,6 +397,27 @@ pub(crate) async fn post_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_attempts_share_the_same_ordered_json_entity() {
+        let body =
+            serde_json::json!({"z": ["\"\n\\\u{0}中文🙂", null, true, {}, []], "a": {"key\t": [-1, 1.25, u64::MAX]}});
+        let client = reqwest::Client::new();
+        let url = "http://127.0.0.1:1/";
+        for custom in [false, true] {
+            let mut headers = HeaderMap::new();
+            if custom {
+                headers.insert("content-type", HeaderValue::from_static("application/vnd.test+json"));
+            }
+            let expected = client.post(url).headers(headers.clone()).json(&body).build().unwrap();
+            let first = HttpRequest { url: url.into(), headers, body: body.clone() }.encode(&client).unwrap();
+            let retry = first.try_clone().unwrap();
+            let bytes = first.body().unwrap().as_bytes().unwrap();
+            assert_eq!(bytes, expected.body().unwrap().as_bytes().unwrap());
+            assert_eq!(first.headers(), expected.headers());
+            assert_eq!(bytes.as_ptr(), retry.body().unwrap().as_bytes().unwrap().as_ptr());
+        }
+    }
 
     #[test]
     fn http_errors_prefer_json_messages() {

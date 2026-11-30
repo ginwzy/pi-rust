@@ -43,7 +43,7 @@ fn reference_read(
     if let Some(mime) = detect_supported_image_mime_type(bytes) {
         let message = format!("Read image file [{mime}].");
         return Ok(ToolExecutionResult {
-            output: Some(vec![ContentBlock::Image { data: to_base64(bytes), mime_type: mime.into() }]),
+            output: Some(vec![ContentBlock::Image { data: to_base64(bytes).into(), mime_type: mime.into() }]),
             diagnostics: Some(vec![ToolDiagnostic::new(DiagnosticSeverity::Info, message).with_code("image")]),
             ..Default::default()
         });

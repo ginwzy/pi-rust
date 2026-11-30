@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use super::transform::{split_error_tool_result_images, transform_messages};
 use crate::registry::StreamOptions;
 pub(crate) use crate::request::HttpRequest;
-use crate::request::{SendOptions, apply_payload_hook, build_headers, provider_response, send_request};
+use crate::request::{RequestBody, SendOptions, build_headers, provider_response, send_request};
 use crate::retry::ProviderRequestError;
 use crate::sse::{SseEvent, sse_events};
 use crate::stream::{AssistantMessageEventStream, EventSender, MessageBuilder, event_channel};
@@ -49,7 +49,7 @@ pub(crate) type RequestFallback = Arc<dyn Fn(&ProviderRequestError) -> Option<Re
 pub(crate) fn spawn_provider_stream<H: SseHandler>(
     model: &Model,
     options: &StreamOptions,
-    request: HttpRequest,
+    request: HttpRequest<impl Into<RequestBody>>,
     handler: H,
 ) -> AssistantMessageEventStream {
     spawn_provider_stream_with(model, options, request, |_| handler)
@@ -60,7 +60,7 @@ pub(crate) fn spawn_provider_stream<H: SseHandler>(
 pub(crate) fn spawn_provider_stream_with<H: SseHandler>(
     model: &Model,
     options: &StreamOptions,
-    request: HttpRequest,
+    request: HttpRequest<impl Into<RequestBody>>,
     make_handler: impl FnOnce(EventSender) -> H,
 ) -> AssistantMessageEventStream {
     spawn_provider_stream_with_fallback(model, options, request, None, make_handler)
@@ -71,7 +71,7 @@ pub(crate) fn spawn_provider_stream_with<H: SseHandler>(
 pub(crate) fn spawn_provider_stream_with_fallback<H: SseHandler>(
     model: &Model,
     options: &StreamOptions,
-    mut request: HttpRequest,
+    request: HttpRequest<impl Into<RequestBody>>,
     fallback: Option<RequestFallback>,
     make_handler: impl FnOnce(EventSender) -> H,
 ) -> AssistantMessageEventStream {
@@ -79,9 +79,9 @@ pub(crate) fn spawn_provider_stream_with_fallback<H: SseHandler>(
     let mut handler = make_handler(sender.clone());
     let mut builder = MessageBuilder::new(model, sender);
     let (model, options) = (model.clone(), options.clone());
+    let HttpRequest { url, headers, body } = request;
+    let body = body.into();
     tokio::spawn(async move {
-        let body = std::mem::take(&mut request.body);
-        request.body = apply_payload_hook(body, options.on_payload.as_ref(), &model).await;
         let send = SendOptions {
             env: &options.env,
             cancel: &options.cancel,
@@ -91,29 +91,35 @@ pub(crate) fn spawn_provider_stream_with_fallback<H: SseHandler>(
             no_retry_statuses: &[],
             label: None,
         };
-        let drive = async {
-            let mut fallback = fallback;
-            let response = loop {
-                let error = match send_request(&request, &send).await {
-                    Ok(response) => break response,
-                    Err(error) => error,
-                };
-                let rewrite = fallback.take().filter(|_| !options.cancel.is_cancelled()).and_then(|f| f(&error));
-                let Some(rewrite) = rewrite else { return Err(error.message) };
-                builder.add_diagnostic(rewrite.diagnostic);
-                request.body = apply_payload_hook(rewrite.body, options.on_payload.as_ref(), &model).await;
+        let result = async {
+            let mut body = body.apply_hook(options.on_payload.as_ref(), &model, &options.cancel).await?;
+            let response = {
+                let mut fallback = fallback;
+                loop {
+                    let request = HttpRequest { url: url.clone(), headers: headers.clone(), body };
+                    let error = match send_request(request, &send).await {
+                        Ok(response) => break response,
+                        Err(error) => error,
+                    };
+                    let rewrite = fallback.take().filter(|_| !options.cancel.is_cancelled()).and_then(|f| f(&error));
+                    let Some(rewrite) = rewrite else { return Err(error.message) };
+                    builder.add_diagnostic(rewrite.diagnostic);
+                    body = RequestBody::Json(rewrite.body)
+                        .apply_hook(options.on_payload.as_ref(), &model, &options.cancel)
+                        .await?;
+                }
             };
             if let Some(hook) = &options.on_response {
                 hook(&provider_response(&response), &model);
             }
             let hook = options.on_provider_stream_event.as_ref().map(|hook| (hook, &model));
-            read_events(&mut builder, response, &mut handler, hook, Some(&options.cancel)).await
-        };
-        let result = tokio::select! {
-            biased;
-            _ = options.cancel.cancelled() => Err(String::new()),
-            result = drive => result,
-        };
+            tokio::select! {
+                biased;
+                _ = options.cancel.cancelled() => Err(String::new()),
+                result = read_events(&mut builder, response, &mut handler, hook, Some(&options.cancel)) => result,
+            }
+        }
+        .await;
         settle(builder, &handler, result, options.cancel.is_cancelled());
     });
     stream
@@ -261,6 +267,30 @@ fn radix36(mut value: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::mock_server::{MockResponse, MockServer, test_model};
+    use crate::providers::openai_responses::ResponsesStream;
+    use crate::stream::AssistantMessageEvent;
+
+    #[tokio::test]
+    async fn a_successful_upload_releases_the_rewrite_before_reading_the_stream() {
+        let server = MockServer::start(MockResponse::SseThenHang(vec![])).await;
+        let model = test_model("openai-responses", "fixture", &server.base_url);
+        let lifetime = Arc::new(());
+        let probe = Arc::downgrade(&lifetime);
+        let fallback: RequestFallback = Arc::new(move |_| {
+            let _ = &lifetime;
+            None
+        });
+        let options = StreamOptions::default();
+        let request = HttpRequest { url: server.base_url, headers: HeaderMap::new(), body: serde_json::json!({}) };
+        let mut stream = spawn_provider_stream_with_fallback(&model, &options, request, Some(fallback), |_| {
+            ResponsesStream::new(&model)
+        });
+        assert!(matches!(stream.next().await, Some(AssistantMessageEvent::Start { .. })));
+        assert!(probe.upgrade().is_none());
+        options.cancel.cancel();
+        assert_eq!(stream.result(&model).await.stop_reason, StopReason::Aborted);
+    }
 
     #[test]
     fn short_hash_matches_upstream() {

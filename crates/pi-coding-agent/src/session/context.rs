@@ -134,11 +134,16 @@ pub fn session_entry_to_context_messages(entry: &Entry) -> Vec<Message> {
 }
 
 fn visit_messages(entry: &Entry, mut emit: impl FnMut(Message)) {
-    if !matches!(entry.kind(), "message" | "custom_message" | "branch_summary" | "compaction") {
+    if entry.kind() == "message" {
+        if let Some(message) = entry.execution_message() {
+            emit(message);
+        }
+        return;
+    }
+    if !matches!(entry.kind(), "custom_message" | "branch_summary" | "compaction") {
         return;
     }
     match entry.data().as_ref() {
-        EntryData::Message(message) => emit(message.clone()),
         EntryData::CustomMessage(custom) => emit(create_custom_message(
             &custom.custom_type,
             custom.content.clone(),
@@ -240,7 +245,7 @@ pub(crate) fn has_context_messages(path: Vec<&Entry>) -> bool {
     context_sources(path).any(|source| {
         !source.omitted
             && match source.entry.kind() {
-                "message" => source.entry.message_role().is_some(),
+                "message" => source.entry.has_context_message(),
                 "custom_message" => matches!(source.entry.data().as_ref(), EntryData::CustomMessage(_)),
                 "compaction" => source.entry.compaction().is_some(),
                 "branch_summary" => source.entry.branch_summary().is_some_and(|summary| !summary.summary.is_empty()),
@@ -300,7 +305,7 @@ fn entry_thinking_level(entry: &Entry) -> Option<ThinkingLevel> {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ProjectionCache(pub Mutex<Option<CachedProjection>>);
+pub(super) struct ProjectionCache(pub Arc<Mutex<Option<CachedProjection>>>);
 
 impl Clone for ProjectionCache {
     fn clone(&self) -> Self {
@@ -331,7 +336,7 @@ impl CachedProjection {
         path: Vec<&Entry>,
         revision: u64,
         leaf: Option<String>,
-        index: &HashMap<String, usize>,
+        index_of: impl Fn(&Entry) -> usize,
         previous: Option<&Self>,
     ) -> Self {
         let (model, thinking_level) = context_settings(&path);
@@ -355,7 +360,7 @@ impl CachedProjection {
                 source.append_messages(&mut cached.context.messages);
             }
             cached.spans.push(ProjectedSpan {
-                index: index[source.entry.id()],
+                index: index_of(source.entry),
                 source: Arc::downgrade(&source.entry.0),
                 edit: source.edit.map(|edit| Arc::downgrade(&edit.0)),
                 omitted: source.omitted,

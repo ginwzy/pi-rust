@@ -146,7 +146,7 @@ impl ModelRuntime {
 
     pub(super) fn filter_disabled_providers(&self, registry: &mut ModelRegistry) {
         let disabled = read(&self.disabled_providers);
-        registry.retain_models(|model| !disabled.contains(&model.provider));
+        registry.retain_providers(|provider| !disabled.contains(provider));
     }
 
     /// Provider ids and display names before global exclusions.
@@ -263,6 +263,10 @@ impl ModelRuntime {
 impl ModelCatalog for ModelRuntime {
     fn all_chat_models(&self) -> Vec<Model> {
         self.all_models()
+    }
+
+    fn available_chat_models(&self) -> Vec<Model> {
+        self.available_models()
     }
 
     fn has_configured_auth(&self, provider: &str) -> bool {

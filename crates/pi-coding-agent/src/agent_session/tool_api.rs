@@ -105,7 +105,7 @@ impl AgentSession {
     /// Give the agent the active tools with their loadout descriptions.
     pub(crate) fn sync_agent_tools(&self) {
         let active = lock(&self.tools).registry.active_tools().to_vec();
-        self.agent.update_state(|state| state.tools = active);
+        self.agent.set_tools(active);
     }
 
     /// Declarations `prepare_loadout` hooks hide from requests.

@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_ai::auth::{ApiKeyCredential, Credential, ResolvedAuth};
-use pi_ai::models::{ModelRegistry, ModelsFileError, builtin_model_arcs};
+use pi_ai::models::{ModelRegistry, ModelsFileError, builtin_model_entries};
 use tokio_util::sync::CancellationToken;
 
 use super::lock;
 use super::model_runtime::{ModelRuntime, read, write};
 use crate::catalog::{
     CatalogConfig, CatalogRefresher, DynamicCatalog, MODEL_REFRESH_TIMEOUT, ModelsStore, RefreshOptions, RefreshResult,
-    ResolverCredentials, build_registry, builtin_catalogs, refresh_with_timeout,
+    ResolverCredentials, build_entries, refresh_with_timeout, update::catalogs_for_entries,
 };
 use crate::llama::{LLAMA_PROVIDER_ID, LlamaCatalogSync, LlamaProvider, check_llama_auth, resolve_llama_auth};
 
@@ -122,7 +122,7 @@ impl ModelRuntime {
         if config.models_json.is_none() {
             config.models_json = std::fs::read_to_string(self.models_path()).ok();
         }
-        let mut catalogs = builtin_catalogs(builtin_model_arcs(), &config);
+        let mut catalogs = catalogs_for_entries(&builtin_model_entries().collect::<Vec<_>>(), &config);
         catalogs.retain(|catalog| catalog.provider_id() != LLAMA_PROVIDER_ID);
         let credentials = Arc::new(ResolverCredentials::new(self.resolver().clone()));
         let refresher = Arc::new(CatalogRefresher::new(setup.store.clone(), credentials));
@@ -196,7 +196,7 @@ impl ModelRuntime {
         if catalogs.is_empty() {
             ModelRegistry::load_lenient(self.models_path())
         } else {
-            build_registry(builtin_model_arcs(), &catalogs, Some(self.models_path()))
+            build_entries(&builtin_model_entries().collect::<Vec<_>>(), &catalogs, Some(self.models_path()))
         }
     }
 

@@ -3,6 +3,9 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use pi_agent::transcript::{declared_tools, hide_tool_declarations};
 use pi_agent::{Agent, AgentContext, AgentHooks, AgentInitialState, SharedTool, run_agent_loop};
 use pi_ai::{Message, SystemMessage, Tool, ToolReference, UserContent};
@@ -42,6 +45,59 @@ fn agent_with(stream_fn: pi_agent::StreamFn, initial: AgentInitialState) -> Agen
     let agent = Agent::with_initial_state(AgentInitialState { model: Some(model()), ..initial });
     agent.set_hooks(AgentHooks { stream_fn: Some(stream_fn), ..AgentHooks::default() });
     agent
+}
+
+#[test]
+fn restored_state_is_shared_and_initialized_once_by_concurrent_readers() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let saved = Message::user("saved");
+    let agent = Agent::with_restored_messages(model(), {
+        let calls = calls.clone();
+        let saved = saved.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![saved]
+        }
+    });
+    agent.set_model(model());
+    agent.set_tools(vec![tool("echo")]);
+    agent.set_thinking_level(pi_ai::ThinkingLevel::High);
+    agent.subscribe_async(|_, _| async {});
+    agent.update_hooks(|hooks| hooks.max_tokens = Some(123));
+    assert_eq!(agent.thinking_level(), pi_ai::ThinkingLevel::High);
+    assert_eq!(agent.model(), model());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                assert_eq!(agent.state().messages.as_slice(), std::slice::from_ref(&saved));
+                agent.update_state(|state| {
+                    let (Message::User(expected), Message::User(actual)) = (&saved, &state.messages[0]) else {
+                        panic!("expected restored user");
+                    };
+                    assert!(Arc::ptr_eq(expected, actual));
+                });
+            });
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn first_prompt_restores_history_and_replacement_supersedes_an_unread_transcript() {
+    let saved = Message::user("restored");
+    let agent = Agent::with_restored_messages(model(), {
+        let saved = saved.clone();
+        move || vec![saved]
+    });
+    let (requests, stream_fn) = sequence(vec![]);
+    agent.set_hooks(AgentHooks { stream_fn: Some(stream_fn), ..AgentHooks::default() });
+    agent.prompt("new prompt", vec![]).await.unwrap();
+    assert_eq!(requests.lock().unwrap()[0].context.messages[0], saved);
+    let replaced = Agent::with_restored_messages(model(), || panic!("restored a superseded transcript"));
+    replaced.replace_messages(vec![saved.clone()]);
+    assert_eq!(replaced.state().messages, [saved]);
 }
 
 #[test]

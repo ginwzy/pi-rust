@@ -40,7 +40,7 @@ pub fn format_output(output: &[CodemodeOutputItem]) -> Vec<ContentBlock> {
     for item in output {
         match item {
             CodemodeOutputItem::Image { data, mime_type } => {
-                items.push(ContentBlock::Image { data: data.clone(), mime_type: mime_type.clone() })
+                items.push(ContentBlock::Image { data: data.clone().into(), mime_type: mime_type.clone() })
             }
             CodemodeOutputItem::Text { text, console: true } => console_lines.push(text.as_str()),
             CodemodeOutputItem::Text { text, console: false } => {
@@ -167,7 +167,7 @@ pub fn save_images(items: Vec<ContentBlock>) -> Vec<ContentBlock> {
     let mut result = Vec::with_capacity(items.len());
     for item in items {
         if let ContentBlock::Image { data, mime_type } = &item {
-            let label = labels.entry(data.clone()).or_insert_with(|| image_label(data, mime_type)).clone();
+            let label = labels.entry(data.as_str().to_owned()).or_insert_with(|| image_label(data, mime_type)).clone();
             result.push(text_block(label));
         }
         result.push(item);

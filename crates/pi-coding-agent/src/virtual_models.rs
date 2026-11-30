@@ -211,25 +211,26 @@ pub fn get_branch_selection(
     branch: &[&Entry],
     get_model: &dyn Fn(&str, &str) -> Option<Model>,
 ) -> Option<(String, String)> {
-    for (index, entry) in branch.iter().enumerate().rev() {
-        match entry.data().as_ref() {
-            EntryData::ModelChange { provider, model_id } => return Some((provider.clone(), model_id.clone())),
-            EntryData::Message(Message::Assistant(message)) if !is_virtual_message(message) => {
-                let response = (message.provider.clone(), message.model.clone());
-                let change = branch[..index].iter().rev().find_map(|entry| match entry.data().as_ref() {
-                    EntryData::ModelChange { provider, model_id } => Some((provider.clone(), model_id.clone())),
-                    _ => None,
-                });
-                let holds = change
-                    .as_ref()
-                    .and_then(|(provider, id)| get_model(provider, id))
-                    .is_some_and(|model| is_virtual_model(&model));
-                return Some(if holds { change.unwrap_or(response) } else { response });
+    let mut response = None;
+    for entry in branch.iter().rev() {
+        if entry.kind() == "model_change"
+            && let EntryData::ModelChange { provider, model_id } = entry.data().as_ref()
+        {
+            if let Some(response) = response
+                && !get_model(provider, model_id).is_some_and(|model| is_virtual_model(&model))
+            {
+                return Some(response);
             }
-            _ => {}
+            return Some((provider.clone(), model_id.clone()));
+        }
+        if response.is_none()
+            && let Some((provider, model_id, api)) = entry.assistant_selection()
+            && api != VIRTUAL_MODEL_API
+        {
+            response = Some((provider, model_id));
         }
     }
-    None
+    response
 }
 
 /// The latest router state a session branch stores for a virtual model.

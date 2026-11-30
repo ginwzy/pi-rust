@@ -216,7 +216,7 @@ where
     let request = prepare.await?;
     let config =
         SendConfig { max_retries: options.max_retries.unwrap_or(0), timeout: None, report: ResponseReport::Never };
-    let response = send(&request, model, options, &config).await.map_err(google_error)?;
+    let response = send(request, model, options, &config).await.map_err(google_error)?;
     out.start();
     let mut handler = GoogleStream::new(label);
     let mut events = std::pin::pin!(hooked_events(response, model, options));

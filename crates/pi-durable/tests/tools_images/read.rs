@@ -58,7 +58,7 @@ fn append(dir: &TempDir, name: &str, bytes: &[u8]) {
 
 fn only_image(result: &ToolExecutionResult) -> (String, String) {
     match result.output.as_deref() {
-        Some([ContentBlock::Image { data, mime_type }]) => (data.clone(), mime_type.clone()),
+        Some([ContentBlock::Image { data, mime_type }]) => (data.as_str().to_owned(), mime_type.clone()),
         other => panic!("expected one image, got {other:?}"),
     }
 }

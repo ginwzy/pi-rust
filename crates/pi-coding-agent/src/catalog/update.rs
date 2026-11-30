@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pi_ai::Model;
 use pi_ai::auth::{AuthResolver, FileCredentialStore};
-use pi_ai::models::provider_base_urls;
+use pi_ai::models::{CatalogEntry, builtin_model_entries, provider_base_urls};
 use tokio_util::sync::CancellationToken;
 
 use super::personalized::{PersonalizedCatalog, account_model_list};
@@ -39,10 +39,14 @@ pub struct CatalogConfig {
 /// where the provider lists them, the Radius gateway catalogs (built-in and `models.json`), and
 /// the llama.cpp router.
 pub fn builtin_catalogs(builtin: &[Arc<Model>], config: &CatalogConfig) -> Vec<Arc<dyn DynamicCatalog>> {
+    catalogs_for_entries(&builtin.iter().cloned().map(CatalogEntry::from).collect::<Vec<_>>(), config)
+}
+
+pub(crate) fn catalogs_for_entries(builtin: &[CatalogEntry], config: &CatalogConfig) -> Vec<Arc<dyn DynamicCatalog>> {
     let mut providers: Vec<&str> = Vec::new();
     for model in builtin {
-        if !providers.contains(&model.provider.as_str()) {
-            providers.push(&model.provider);
+        if !providers.contains(&model.provider()) {
+            providers.push(model.provider());
         }
     }
     let mut catalogs: Vec<Arc<dyn DynamicCatalog>> = Vec::new();
@@ -57,8 +61,8 @@ pub fn builtin_catalogs(builtin: &[Arc<Model>], config: &CatalogConfig) -> Vec<A
             continue;
         }
         if let Some((personalize, interval)) = account_model_list(provider) {
-            let own = builtin.iter().filter(|model| model.provider == provider).cloned().collect();
-            let mut catalog = PersonalizedCatalog::new(provider, own, personalize)
+            let own = builtin.iter().filter(|entry| entry.provider() == provider).cloned().collect();
+            let mut catalog = PersonalizedCatalog::from_entries(provider, own, personalize)
                 .with_catalog(config.catalog_base_url.as_deref(), config.local_generated_at)
                 .with_provider_base_url(base_urls.get(provider).cloned())
                 .with_interval(interval);
@@ -137,7 +141,7 @@ pub async fn refresh_model_catalogs(agent_dir: &Path, config: &CatalogConfig) ->
     if config.models_json.is_none() {
         config.models_json = std::fs::read_to_string(&models_json_path).ok();
     }
-    let catalogs = builtin_catalogs(pi_ai::models::builtin_model_arcs(), &config);
+    let catalogs = catalogs_for_entries(&builtin_model_entries().collect::<Vec<_>>(), &config);
     let cancel = CancellationToken::new();
     let result = refresh_with_timeout(&refresher, &catalogs, true, true, MODEL_REFRESH_TIMEOUT, &cancel).await;
     update_models_outcome(&result)

@@ -9,7 +9,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageEncoder, RgbaImage};
-use pi_ai::ImageResizeOptions;
+use pi_ai::{ImageData, ImageResizeOptions};
 
 use super::exif::apply_exif_orientation;
 use crate::export::json::js_to_fixed;
@@ -23,7 +23,7 @@ pub const DEFAULT_JPEG_QUALITY: u8 = 80;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResizedImage {
     /// Base64 image data.
-    pub data: String,
+    pub data: ImageData,
     pub mime_type: String,
     pub original_width: u32,
     pub original_height: u32,
@@ -86,6 +86,15 @@ fn js_round(value: f64) -> u32 {
 /// Resize to fit `options` (defaults: 2000x2000, 4.5MB of base64, JPEG quality 80).
 /// Returns `None` when the image cannot be decoded or cannot get below the byte limit.
 pub fn resize_image(input: &[u8], mime_type: &str, options: Option<&ImageResizeOptions>) -> Option<ResizedImage> {
+    resize_image_with_original(input, mime_type, options, None)
+}
+
+pub(super) fn resize_image_with_original(
+    input: &[u8],
+    mime_type: &str,
+    options: Option<&ImageResizeOptions>,
+    original: Option<ImageData>,
+) -> Option<ResizedImage> {
     let limits = ResizeLimits::from_options(options);
     let image = decode_oriented(input)?;
     let (original_width, original_height) = (image.width(), image.height());
@@ -94,10 +103,11 @@ pub fn resize_image(input: &[u8], mime_type: &str, options: Option<&ImageResizeO
         && original_height <= limits.max_height
         && base64_len(input.len()) < limits.max_bytes
     {
+        drop(image);
         let format = mime_type.split('/').nth(1).unwrap_or("png");
         let mime_type = if mime_type.is_empty() { format!("image/{format}") } else { mime_type.to_string() };
         return Some(ResizedImage {
-            data: base64::engine::general_purpose::STANDARD.encode(input),
+            data: original.unwrap_or_else(|| base64::engine::general_purpose::STANDARD.encode(input).into()),
             mime_type,
             original_width,
             original_height,
@@ -106,6 +116,7 @@ pub fn resize_image(input: &[u8], mime_type: &str, options: Option<&ImageResizeO
             was_resized: false,
         });
     }
+    drop(original);
 
     let (mut width, mut height) = (original_width, original_height);
     if width > limits.max_width {
@@ -133,7 +144,7 @@ pub fn resize_image(input: &[u8], mime_type: &str, options: Option<&ImageResizeO
             let Some(bytes) = bytes else { continue };
             if base64_len(bytes.len()) < limits.max_bytes {
                 return Some(ResizedImage {
-                    data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    data: base64::engine::general_purpose::STANDARD.encode(&bytes).into(),
                     mime_type: mime_type.to_string(),
                     original_width,
                     original_height,

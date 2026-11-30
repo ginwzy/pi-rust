@@ -12,7 +12,7 @@ use super::builtins::mcp::set_servers_section;
 use super::{AgentSession, lock};
 use crate::app::{format_no_api_key_found_message, oauth_failed_message};
 use crate::compaction::{find_message_entry_id, find_tool_result_entry_ids};
-use crate::images::{ProcessImageOptions, decode_base64_lenient, process_image};
+use crate::images::{ProcessImageOptions, process_prompt_image};
 use crate::messages::{CustomMessage, CustomRole};
 use crate::resources::expand_user_input;
 use crate::session::EntryData;
@@ -190,7 +190,7 @@ impl AgentSession {
         }
         let from_extension = source == "extension";
         let behavior = if self.is_streaming() { options.streaming_behavior } else { None };
-        let input = self.run_input_handlers(text, options.images.clone(), &source, behavior).await;
+        let input = self.run_input_handlers(text, options.images, &source, behavior).await;
         check_cancelled(options.cancel.as_ref())?;
         let Some((text, input_images)) = input? else {
             preflight(PromptDisposition::Handled);
@@ -245,7 +245,7 @@ impl AgentSession {
         }
         self.file_checkpoints.begin_prompt(&self.session_id());
         self.notify_idle();
-        let messages = match self.prepare_run(&trigger, cancel).await {
+        let messages = match self.prepare_run(trigger, cancel).await {
             Ok(messages) => messages,
             Err(error) => {
                 lock(&self.state).run_active = false;
@@ -267,7 +267,7 @@ impl AgentSession {
     /// first when the prompt changed (upstream `_prepareRun`).
     async fn prepare_run(
         &self,
-        trigger: &RunTrigger,
+        trigger: RunTrigger,
         cancel: Option<&CancellationToken>,
     ) -> anyhow::Result<Vec<Message>> {
         let last_assistant = self.with_state(|state| {
@@ -292,23 +292,23 @@ impl AgentSession {
         let mut prompt_options = self.effective_prompt_options();
         set_servers_section(&mut prompt_options, servers_section);
         // Before image normalization, so a model chosen by a handler sets the resize profile.
-        let (prompt_options, extra) = self.run_before_agent_start(trigger, prompt_options).await;
+        let (prompt_options, extra) = self.run_before_agent_start(&trigger, prompt_options).await;
         // Admission begins here. A later stop preserves the accepted input and aborts its run.
         check_cancelled(cancel)?;
         let mut messages = match trigger {
             RunTrigger::User { prompt, images, from_extension, input_id } => {
                 let (images, hints) = self.normalize_prompt_images(images);
-                let text = if hints.is_empty() { prompt.clone() } else { format!("{prompt}\n\n{}", hints.join("\n")) };
+                let text = if hints.is_empty() { prompt } else { format!("{prompt}\n\n{}", hints.join("\n")) };
                 let mut message = user_message(&text, images);
                 if let Message::User(user) = &mut message {
-                    Arc::make_mut(user).input_id = input_id.clone();
+                    Arc::make_mut(user).input_id = input_id;
                 }
-                if *from_extension {
+                if from_extension {
                     self.note_extension_prompt(&message);
                 }
                 vec![message]
             }
-            RunTrigger::Custom(message) => vec![message.clone().into_message()],
+            RunTrigger::Custom(message) => vec![message.into_message()],
         };
         messages.append(&mut lock(&self.state).pending_next_turn);
         messages.extend(extra);
@@ -348,7 +348,7 @@ impl AgentSession {
     }
 
     /// Resize prompt images per `images.autoResize`; unusable images become hints.
-    fn normalize_prompt_images(&self, images: &[ContentBlock]) -> (Vec<ContentBlock>, Vec<String>) {
+    fn normalize_prompt_images(&self, images: Vec<ContentBlock>) -> (Vec<ContentBlock>, Vec<String>) {
         let auto_resize = self.settings().image_auto_resize();
         let options = match self.limits_model() {
             Some(model) => ProcessImageOptions::for_model(&model, auto_resize),
@@ -358,10 +358,10 @@ impl AgentSession {
         let mut hints = Vec::new();
         for image in images {
             let ContentBlock::Image { data, mime_type } = image else {
-                normalized.push(image.clone());
+                normalized.push(image);
                 continue;
             };
-            match process_image(&decode_base64_lenient(data), mime_type, &options) {
+            match process_prompt_image(data, &mime_type, &options) {
                 Ok(processed) => {
                     normalized.push(ContentBlock::Image { data: processed.data, mime_type: processed.mime_type });
                     hints.extend(processed.hints);

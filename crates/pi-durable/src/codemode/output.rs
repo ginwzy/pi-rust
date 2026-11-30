@@ -104,7 +104,7 @@ async fn save_images(items: Vec<ContentBlock>, write: &dyn OutputFile) -> Vec<Co
     let mut result = Vec::with_capacity(items.len());
     for item in items {
         if let ContentBlock::Image { data, mime_type } = &item {
-            if !labels.contains_key(data) {
+            if !labels.contains_key(data.as_str()) {
                 let bytes = decode_base64(data);
                 let kind = format!("{mime_type}, {} bytes", bytes.len());
                 let name = format!("image-{}{}", labels.len() + 1, image_extension(mime_type));
@@ -113,9 +113,9 @@ async fn save_images(items: Vec<ContentBlock>, write: &dyn OutputFile) -> Vec<Co
                     Ok(path) => format!("[Image saved to {path} ({kind})]"),
                     Err(error) => format!("[Image ({kind}) could not be saved: {error}]"),
                 };
-                labels.insert(data.clone(), label);
+                labels.insert(data.as_str().to_owned(), label);
             }
-            result.push(ContentBlock::text(labels[data].clone()));
+            result.push(ContentBlock::text(labels[data.as_str()].clone()));
         }
         result.push(item);
     }

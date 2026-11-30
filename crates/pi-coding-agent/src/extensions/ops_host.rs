@@ -62,20 +62,28 @@ fn builtin_info(runner: &ExtensionRunner, name: &str) -> Result<Value, JsError> 
 }
 
 fn catalog(kind: &str, args: &Args) -> Value {
-    let mut models = pi_ai::models::builtin_models();
+    let entries: Vec<_> = pi_ai::models::builtin_model_entries().collect();
     match kind {
         "model" => {
             let (provider, id) = (args.opt_str(1), args.opt_str(2));
-            json!(models.find(|model| Some(&model.provider) == provider.as_ref() && Some(&model.id) == id.as_ref()))
+            json!(
+                entries
+                    .iter()
+                    .find(|entry| Some(entry.provider()) == provider.as_deref() && Some(entry.id()) == id.as_deref())
+                    .map(|entry| entry.arc().as_ref())
+            )
         }
         "models" => {
             let provider = args.opt_str(1);
-            let models: Vec<_> =
-                models.filter(|model| provider.as_ref().is_none_or(|wanted| &model.provider == wanted)).collect();
+            let models: Vec<_> = entries
+                .iter()
+                .filter(|entry| provider.as_ref().is_none_or(|wanted| entry.provider() == wanted))
+                .map(|entry| entry.arc().as_ref())
+                .collect();
             json!(models)
         }
         _ => {
-            let mut providers: Vec<&str> = models.map(|model| model.provider.as_str()).collect();
+            let mut providers: Vec<&str> = entries.iter().map(|entry| entry.provider()).collect();
             providers.dedup();
             providers.sort_unstable();
             providers.dedup();

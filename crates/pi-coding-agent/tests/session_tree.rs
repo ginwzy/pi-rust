@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use pi_ai::ThinkingLevel;
-use pi_coding_agent::session::EntryData;
+use pi_coding_agent::session::{Entry, EntryData};
 use serde_json::json;
 
 #[test]
@@ -87,6 +87,32 @@ fn compaction_and_custom_entries_join_the_tree() {
     assert_eq!(session.entries()[4].parent_id(), Some(custom.as_str()));
     // Custom entries stay out of the model context.
     assert_eq!(roles(&session.build_session_context().messages), ["compactionSummary", "user", "assistant", "user"]);
+}
+
+#[test]
+fn custom_data_serializes_in_order_and_a_failed_encode_does_not_append() {
+    let mut session = memory();
+    let root = session.append_custom_entry("absent", None).unwrap();
+    let missing = session.get_entry(&root).unwrap();
+    assert!(!missing.to_raw_map().contains_key("data"));
+    let explicit_null = session.append_custom_entry("explicit", Some(serde_json::Value::Null)).unwrap();
+    let entry = session.get_entry(&explicit_null).unwrap();
+    assert!(entry.to_raw_map().get("data").unwrap().is_null());
+
+    let payload = json!({"second": "中\n", "first": [1, 2]});
+    let id = session.append_custom_entry_with_data("a\"b", &payload).unwrap();
+    let entry = session.get_entry(&id).unwrap();
+    let expected = json!({"type":"custom", "customType":"a\"b", "data":payload, "id":id,
+        "parentId":explicit_null, "timestamp":entry.timestamp()});
+    let line = serde_json::to_string(&expected).unwrap();
+    assert_eq!(entry.to_json_line(), line);
+    assert_eq!(entry.encoded_bytes(), line.len());
+    assert_eq!(Entry::from_json_line(&line).unwrap().to_json_line(), line);
+
+    let invalid = std::collections::BTreeMap::from([([1, 2], "invalid JSON object key")]);
+    assert!(session.append_custom_entry_with_data("invalid", &invalid).is_err());
+    assert_eq!(session.entries().len(), 3);
+    assert_eq!(session.leaf_id(), Some(id.as_str()));
 }
 
 #[test]

@@ -1,6 +1,10 @@
 //! Message, content, usage, tool, and model types. JSON field names match the
 //! TypeScript pi packages, so session files stay readable by both implementations.
 
+mod image;
+
+pub use image::ImageData;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -52,7 +56,7 @@ pub enum ContentBlock {
         redacted: bool,
     },
     Image {
-        data: String,
+        data: ImageData,
         mime_type: String,
     },
     ToolCall(ToolCall),
@@ -264,10 +268,10 @@ impl AssistantMessage {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolResultMessage {
+pub struct ToolResultMessage<Content = Vec<ContentBlock>> {
     pub tool_call_id: String,
     pub tool_name: String,
-    pub content: Vec<ContentBlock>,
+    pub content: Content,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     /// Usage of the tool execution itself, outside the main context accounting.

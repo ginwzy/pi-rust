@@ -107,7 +107,7 @@ pub(crate) fn parse_models_file(text: &str) -> Result<ModelsFile, String> {
     serde_json::from_str(&stripped).map_err(|error| error.to_string())
 }
 
-use super::is_chat_model as is_chat;
+use super::CatalogEntry;
 
 const NESTED_COMPAT_KEYS: [&str; 4] =
     ["openRouterRouting", "vercelGatewayRouting", "chatTemplateKwargs", "chatTemplateArgs"];
@@ -153,8 +153,9 @@ fn override_applies(model: &Model, key: &str) -> bool {
     }
 }
 
-pub(crate) fn apply_override(model: &mut Arc<Model>, patch: &Map<String, Value>) -> Result<(), String> {
-    let Value::Object(mut target) = serde_json::to_value(model.as_ref()).map_err(|error| error.to_string())? else {
+pub(super) fn apply_override(entry: &mut CatalogEntry, patch: &Map<String, Value>) -> Result<(), String> {
+    let model = entry.arc().as_ref();
+    let Value::Object(mut target) = serde_json::to_value(model).map_err(|error| error.to_string())? else {
         return Err("model did not serialize to an object".into());
     };
     for (key, value) in patch.iter().filter(|(key, _)| override_applies(model, key)) {
@@ -197,8 +198,8 @@ pub(crate) fn apply_override(model: &mut Arc<Model>, patch: &Map<String, Value>)
         }
     }
     let updated: Model = serde_json::from_value(Value::Object(target)).map_err(|error| error.to_string())?;
-    if updated != **model {
-        *model = Arc::new(updated);
+    if updated != *model {
+        *entry = Arc::new(updated).into();
     }
     Ok(())
 }
@@ -260,21 +261,22 @@ fn model_from_definition(
     })
 }
 
-fn find_defaults<'a>(models: &'a [Arc<Model>], id: &str, api: Option<&str>) -> Option<&'a Model> {
-    let chat = || models.iter().map(Arc::as_ref).filter(|model| is_chat(model));
+fn find_defaults<'a>(models: &'a [CatalogEntry], id: &str, api: Option<&str>) -> Option<&'a Model> {
+    let chat = || models.iter().filter(|entry| entry.kind() == "chat");
     chat()
-        .find(|model| model.id == id)
-        .or_else(|| api.and_then(|api| chat().find(|model| model.api == api)))
-        .or_else(|| chat().find(|model| model.api == "openai-completions"))
+        .find(|entry| entry.id() == id)
+        .or_else(|| api.and_then(|api| chat().find(|entry| entry.arc().api == api)))
+        .or_else(|| chat().find(|entry| entry.arc().api == "openai-completions"))
         .or_else(|| chat().next())
+        .map(|entry| entry.arc().as_ref())
 }
 
 /// Apply one provider's configuration to its models (built-in plus custom).
 pub(crate) fn apply_provider(
     provider: &str,
-    mut models: Vec<Arc<Model>>,
+    mut models: Vec<CatalogEntry>,
     config: &ProviderConfig,
-) -> Result<Vec<Arc<Model>>, String> {
+) -> Result<Vec<CatalogEntry>, String> {
     if config.oauth.is_some() && config.base_url.is_none() {
         return Err(format!("Provider {provider}: \"baseUrl\" is required when \"oauth\" is set."));
     }
@@ -293,40 +295,42 @@ pub(crate) fn apply_provider(
             "Provider {provider}: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", or \"models\"."
         ));
     }
-    for model in &mut models {
+    for entry in &mut models {
         if config.oauth.as_deref() != Some("radius")
             && let Some(base_url) = &config.base_url
-            && model.base_url != *base_url
+            && entry.arc().base_url != *base_url
         {
-            Arc::make_mut(model).base_url.clone_from(base_url);
+            entry.make_mut().base_url.clone_from(base_url);
         }
         let Some(patch) = &config.compat else { continue };
-        let compat = if is_chat(model) {
-            merge_compat(model.compat.as_ref(), Some(patch))
-        } else if model.model_type.as_deref() == Some("classifier") {
+        let compat = if entry.kind() == "chat" {
+            merge_compat(entry.arc().compat.as_ref(), Some(patch))
+        } else if entry.kind() == "classifier" {
             // Classifier APIs read their own compat fields, such as how a System One service takes images.
-            let mut compat = model.compat.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut compat = entry.arc().compat.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
             compat.extend(patch.iter().map(|(key, value)| (key.clone(), value.clone())));
             Some(Value::Object(compat))
         } else {
             continue;
         };
-        if model.compat != compat {
-            Arc::make_mut(model).compat = compat;
+        if entry.arc().compat != compat {
+            entry.make_mut().compat = compat;
         }
     }
     for definition in config.models.iter().flatten() {
         let defaults = find_defaults(&models, &definition.id, definition.api.as_deref().or(config.api.as_deref()));
         let model = model_from_definition(provider, definition, config, defaults)?;
-        let kind = model.model_type.clone();
-        match models.iter_mut().find(|existing| existing.id == model.id && existing.model_type == kind) {
-            Some(existing) if **existing != model => *existing = Arc::new(model),
+        match models
+            .iter_mut()
+            .find(|existing| existing.id() == model.id && existing.model_type() == model.model_type.as_deref())
+        {
+            Some(existing) if **existing.arc() != model => *existing = Arc::new(model).into(),
             Some(_) => {}
-            None => models.push(Arc::new(model)),
+            None => models.push(Arc::new(model).into()),
         }
     }
     for (id, patch) in config.model_overrides.iter().flatten() {
-        for model in models.iter_mut().filter(|model| &model.id == id) {
+        for model in models.iter_mut().filter(|entry| entry.id() == id) {
             apply_override(model, patch).map_err(|error| format!("Provider {provider}, model {id}: {error}"))?;
         }
     }

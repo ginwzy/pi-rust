@@ -32,14 +32,14 @@ impl RadiusCatalog {
         let provider_id = provider_id.into();
         let gateway = normalize_radius_gateway_url(gateway.unwrap_or(DEFAULT_RADIUS_GATEWAY));
         let baseline = if gateway == normalize_radius_gateway_url(DEFAULT_RADIUS_GATEWAY) {
-            pi_ai::models::builtin_model_arcs()
-                .iter()
-                .filter(|model| model.provider == RADIUS_PROVIDER_ID)
+            pi_ai::models::builtin_model_entries()
+                .filter(|entry| entry.provider() == RADIUS_PROVIDER_ID)
+                .map(|entry| entry.arc().clone())
                 .map(|model| {
                     if model.provider == provider_id {
-                        model.clone()
+                        model
                     } else {
-                        Arc::new(Model { provider: provider_id.clone(), ..(**model).clone() })
+                        Arc::new(Model { provider: provider_id.clone(), ..(*model).clone() })
                     }
                 })
                 .collect()

@@ -239,7 +239,7 @@ async fn read_image(
     let message =
         std::iter::once(format!("Read image file [{image_type}].")).chain(notes).collect::<Vec<_>>().join(" ");
     Ok(ToolExecutionResult {
-        output: Some(vec![ContentBlock::Image { data, mime_type: image_type }]),
+        output: Some(vec![ContentBlock::Image { data: data.into(), mime_type: image_type }]),
         diagnostics: Some(vec![ToolDiagnostic::new(DiagnosticSeverity::Info, message).with_code("image")]),
         ..Default::default()
     })

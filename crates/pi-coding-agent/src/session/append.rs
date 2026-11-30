@@ -2,6 +2,7 @@
 //! follows the upstream object literals so files match ones the TypeScript pi writes.
 
 use pi_ai::{ContentBlock, Message, SystemMessage, ThinkingLevel, Usage, UserContent};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::SessionManager;
@@ -31,16 +32,15 @@ impl PendingEntry<'_> {
         Entry::native(kind, self.id, self.parent, iso_timestamp(), data)
     }
 
-    pub fn custom(self, custom_type: &str, data: Option<Value>) -> Entry {
-        let Some(data) = data else {
-            return self.native("custom", EntryData::Custom { custom_type: custom_type.into(), data: None });
-        };
-        let Value::Object(entry) = json!({"type":"custom", "customType":custom_type, "data":data,
-            "id":self.id, "parentId":self.parent, "timestamp":iso_timestamp()})
-        else {
-            unreachable!()
-        };
-        Entry::from_raw(entry)
+    pub fn custom(self, custom_type: &str, data: Option<&Value>) -> serde_json::Result<Entry> {
+        match data {
+            Some(data) => self.custom_with_data(custom_type, data),
+            None => Ok(self.native("custom", EntryData::Custom { custom_type: custom_type.into(), data: None })),
+        }
+    }
+
+    fn custom_with_data<T: Serialize + ?Sized>(self, custom_type: &str, data: &T) -> serde_json::Result<Entry> {
+        Entry::custom_with_data(custom_type, &self.id, self.parent, &iso_timestamp(), data)
     }
 
     pub fn custom_message(
@@ -191,8 +191,37 @@ impl SessionManager {
 
     /// Extension state that never enters the LLM context.
     pub fn append_custom_entry(&mut self, custom_type: &str, data: Option<Value>) -> anyhow::Result<String> {
-        let entry = self.pending_entry().custom(custom_type, data);
+        let entry = self.pending_entry().custom(custom_type, data.as_ref())?;
         self.append_entry(entry)
+    }
+
+    /// Append a custom entry by serializing its borrowed data directly into the stored JSON line.
+    pub fn append_custom_entry_with_data<T: Serialize + ?Sized>(
+        &mut self,
+        custom_type: &str,
+        data: &T,
+    ) -> anyhow::Result<String> {
+        let entry = self.pending_entry().custom_with_data(custom_type, data)?;
+        self.append_entry(entry)
+    }
+
+    /// Serialize borrowed data once into sealed pages and publish the custom entry after the public write succeeds.
+    pub fn append_paged_custom_entry<T: Serialize + ?Sized>(
+        &mut self,
+        custom_type: &str,
+        data: &T,
+        map: super::MapPages,
+    ) -> anyhow::Result<String> {
+        if !self.is_persisted() {
+            return self.append_custom_entry_with_data(custom_type, data);
+        }
+        let pending = self.pending_entry();
+        let entry = Entry::paged_custom(custom_type, &pending.id, pending.parent, &iso_timestamp(), data, map)?;
+        self.entries.push(entry);
+        let result = self.persist_entry(self.entries.len() - 1);
+        let entry = self.entries.pop().expect("staged custom entry");
+        result?;
+        Ok(self.publish_entry(entry))
     }
 
     /// Set the display name. Line breaks become spaces; an empty name clears it.

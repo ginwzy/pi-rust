@@ -1,3 +1,5 @@
+mod restored;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,6 +24,7 @@ fn assert_same(left: &Message, right: &Message) {
         (Message::System(left), Message::System(right)) => Arc::ptr_eq(left, right),
         (Message::User(left), Message::User(right)) => Arc::ptr_eq(left, right),
         (Message::Assistant(left), Message::Assistant(right)) => Arc::ptr_eq(left, right),
+        (Message::ToolResult(left), Message::ToolResult(right)) => Arc::ptr_eq(left, right),
         (Message::Custom(left), Message::Custom(right)) => Arc::ptr_eq(left, right),
         _ => false,
     };

@@ -1,6 +1,7 @@
 mod lifecycle;
 mod streaming;
 
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::StreamFn;
@@ -10,6 +11,7 @@ use pi_ai::{
 };
 use pi_coding_agent::messages::convert_to_llm;
 use pi_coding_agent::session::SessionManager;
+use pi_coding_agent::session::entry::PagedHistory;
 use serde_json::{Value, json};
 
 use crate::harness::{Options, event_order, harness, open_session_with, record};
@@ -85,6 +87,53 @@ fn seed(mut manager: SessionManager, model: &Model) -> SessionManager {
     assert!(native.iter().all(|entry| entry.native_message().is_some()));
     assert!(fallback.ordered_json().is_some() && fallback.native_message().is_none());
     manager
+}
+
+#[tokio::test]
+async fn first_request_from_a_cold_paged_restore_shares_the_active_execution_messages() {
+    let harness = harness(Options {
+        settings: json!({"cacheWarming":"off","compaction":{"enabled":false}}),
+        responses: vec![pi_ai::providers::faux::FauxResponse::text("continued")],
+        ..Options::default()
+    })
+    .await;
+    let model = harness.session.model().unwrap();
+    let original = seed(SessionManager::create(&harness.cwd, Some(&harness.agent_dir.join("paged"))), &model);
+    let expected = original.build_session_context().messages;
+    let mut pages = PagedHistory::default();
+    for entry in original.entries() {
+        pages.push(entry.clone()).unwrap();
+    }
+    let entries = pages
+        .seal(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(Box::new(bytes))
+        })
+        .unwrap();
+    let manager = SessionManager::from_verified_v3(original.file().unwrap(), original.header_value(), entries).unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let first = captured.clone();
+    let session = open_session_with(&harness.services, manager, |options| {
+        options.model = Some(model);
+        options.stream_fn = Some(Arc::new(move |model, context, options| {
+            assert!(first.lock().unwrap().replace(context.clone()).is_none());
+            pi_ai::stream(model, context, options)
+        }));
+    })
+    .await;
+    session.prompt("continue", Vec::new()).await.unwrap();
+    let projection = session.session_manager().build_session_context().messages;
+    let saved = &projection[..expected.len()];
+    assert_eq!(saved, expected);
+    assert_prefix(saved, &session.messages());
+    let request = captured.lock().unwrap().take().unwrap();
+    assert_prefix(saved, &request.messages);
+    let requests = harness.provider.requests();
+    assert_eq!(requests.len(), 1);
+    let flattened = pi_ai::transcript::flatten_context(&request);
+    assert_eq!(requests[0], flattened);
+    assert_prefix(&flattened.messages, &requests[0].messages);
 }
 
 fn sse(delta: Value, finish: &str) -> Reply {

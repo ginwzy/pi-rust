@@ -198,7 +198,7 @@ async fn exchange(
         no_retry_statuses: &[],
         label: Some("Token exchange"),
     };
-    let response = match send_request(&request, &send).await {
+    let response = match send_request(request, &send).await {
         Ok(response) => response,
         Err(error) if error.aborted => return Err("Request was aborted".into()),
         Err(error) => return Err(exchange_error(&url, config, error)),

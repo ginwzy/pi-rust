@@ -273,7 +273,9 @@ fn to_input(request: AgentPromptRequest) -> UserContent {
         Some(images) => {
             let mut content = vec![ContentBlock::text(request.message)];
             content.extend(
-                images.into_iter().map(|image| ContentBlock::Image { data: image.data, mime_type: image.mime_type }),
+                images
+                    .into_iter()
+                    .map(|image| ContentBlock::Image { data: image.data.into(), mime_type: image.mime_type }),
             );
             UserContent::Blocks(content)
         }

@@ -219,11 +219,11 @@ impl AgentSession {
 
     /// The selected model; `None` until one is chosen (for example before `/login`).
     pub fn model(&self) -> Option<Model> {
-        self.model_selected.load(Ordering::Relaxed).then(|| self.with_state(|state| state.model.clone()))
+        self.model_selected.load(Ordering::Relaxed).then(|| self.agent.model())
     }
 
     pub fn thinking_level(&self) -> ThinkingLevel {
-        self.with_state(|state| state.thinking_level)
+        self.agent.thinking_level()
     }
 
     pub fn session_file(&self) -> Option<PathBuf> {
@@ -321,7 +321,7 @@ impl AgentSession {
     /// Set the agent transcript from the session projection (upstream `refreshContext`).
     pub fn refresh_context(&self) {
         let messages = self.session_manager().build_session_context().messages;
-        self.agent.update_state(|state| state.messages = messages);
+        self.agent.replace_messages(messages);
     }
 
     /// Abort all work, detach from the agent, and drop every listener.

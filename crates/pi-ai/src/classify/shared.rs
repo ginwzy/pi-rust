@@ -69,7 +69,7 @@ pub(crate) async fn post_classifier_request(
         HttpRequest { url, headers, body: apply_payload_hook(body, options.on_payload.as_ref(), model).await };
     let send =
         SendOptions { label: Some(label), no_retry_statuses, ..SendOptions::from_request(options, DEFAULT_RETRIES) };
-    let (response, json) = post_json(&request, &send).await?;
+    let (response, json) = post_json(request, &send).await?;
     if let Some(on_response) = &options.on_response {
         on_response(&response, model);
     }

@@ -76,6 +76,10 @@ pub type OnProviderStreamEventFn = Arc<dyn Fn(&serde_json::Value, &Model) + Send
 /// `api_key` falls back to the provider's environment variable.
 #[derive(Clone, Default)]
 pub struct StreamOptions {
+    /// Optional native reader for a sealed, unlinked large Responses upload. Small bodies stay in memory.
+    pub map_upload: Option<crate::MapUpload>,
+    /// Produce large, unhooked Responses uploads in bounded blocks with a fixed Content-Length.
+    pub stream_upload: bool,
     pub api_key: Option<String>,
     pub cancel: CancellationToken,
     /// Explicit parent span for telemetry produced by this logical request.

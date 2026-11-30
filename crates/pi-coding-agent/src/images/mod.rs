@@ -9,9 +9,10 @@ mod resize;
 mod tests;
 
 use base64::Engine;
-use pi_ai::{ContentBlock, ImageResizeOptions, Model};
+use pi_ai::{ContentBlock, ImageData, ImageResizeOptions, Model};
 
 pub use block::{BLOCKED_IMAGE_TEXT, block_images};
+use resize::resize_image_with_original;
 pub use resize::{
     DEFAULT_JPEG_QUALITY, DEFAULT_MAX_BYTES, DEFAULT_MAX_HEIGHT, DEFAULT_MAX_WIDTH, ResizeLimits, ResizedImage,
     decode_oriented, encode_jpeg, encode_png, format_dimension_note, resize_image,
@@ -43,7 +44,7 @@ impl ProcessImageOptions {
 /// An image ready to send: base64 data, its MIME type, and notes for the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessedImage {
-    pub data: String,
+    pub data: ImageData,
     pub mime_type: String,
     pub hints: Vec<String>,
 }
@@ -106,10 +107,38 @@ fn conversion_hint(from: Option<&str>, to: &str) -> Option<String> {
 /// Normalize, then resize when enabled (upstream `processImage`). `Err` carries the
 /// `[Image omitted: ...]` note that replaces the image.
 pub fn process_image(bytes: &[u8], mime_type: &str, options: &ProcessImageOptions) -> Result<ProcessedImage, String> {
+    process_image_with_original(bytes, mime_type, options, None)
+}
+
+pub(crate) fn process_prompt_image(
+    data: ImageData,
+    mime_type: &str,
+    options: &ProcessImageOptions,
+) -> Result<ProcessedImage, String> {
+    if let Some(bytes) = data.original_bytes() {
+        return process_image_with_original(&bytes, mime_type, options, Some(data));
+    }
+    match base64::engine::general_purpose::STANDARD.decode(&data) {
+        Ok(bytes) => process_image_with_original(&bytes, mime_type, options, Some(data)),
+        Err(_) => {
+            let bytes = decode_base64_lenient(&data);
+            drop(data);
+            process_image(&bytes, mime_type, options)
+        }
+    }
+}
+
+fn process_image_with_original(
+    bytes: &[u8],
+    mime_type: &str,
+    options: &ProcessImageOptions,
+    mut original: Option<ImageData>,
+) -> Result<ProcessedImage, String> {
     let converted;
     let (bytes, mime_type, converted_from) = match normalize_supported_mime_type(mime_type) {
         Some(normalized) => (bytes, normalized, None),
         None => {
+            original = None;
             converted = convert_image_bytes_to_png(bytes).ok_or_else(|| {
                 "[Image omitted: could not be converted to a supported inline image format.]".to_string()
             })?;
@@ -120,11 +149,11 @@ pub fn process_image(bytes: &[u8], mime_type: &str, options: &ProcessImageOption
     let mut hints = Vec::new();
     if !options.auto_resize {
         hints.extend(conversion_hint(converted_from.as_deref(), mime_type));
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let data = original.unwrap_or_else(|| base64::engine::general_purpose::STANDARD.encode(bytes).into());
         return Ok(ProcessedImage { data, mime_type: mime_type.to_string(), hints });
     }
 
-    let resized = resize_image(bytes, mime_type, options.resize.as_ref())
+    let resized = resize_image_with_original(bytes, mime_type, options.resize.as_ref(), original)
         .ok_or_else(|| "[Image omitted: could not be resized below the inline image size limit.]".to_string())?;
     hints.extend(conversion_hint(converted_from.as_deref(), &resized.mime_type));
     hints.extend(format_dimension_note(&resized));

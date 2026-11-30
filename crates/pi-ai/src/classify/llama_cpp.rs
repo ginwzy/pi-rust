@@ -135,7 +135,7 @@ impl Request<'_> {
         let headers = build_headers(defaults, &self.model.headers, &options.headers, &options.suppressed_headers);
         let request = HttpRequest { url: format!("{}{path}", self.root), headers, body };
         let send = SendOptions { label: Some(LABEL), ..SendOptions::from_request(options, DEFAULT_RETRIES) };
-        let (response, json) = post_json(&request, &send).await?;
+        let (response, json) = post_json(request, &send).await?;
         if let (true, Some(on_response)) = (hooks, &options.on_response) {
             on_response(&response, self.model);
         }

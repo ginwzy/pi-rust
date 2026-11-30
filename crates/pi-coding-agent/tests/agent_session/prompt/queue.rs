@@ -1,6 +1,6 @@
 use crate::harness::{Options, harness, wait_until};
 use pi_agent::AgentEvent;
-use pi_ai::{Message, UserContent, UserMessage, providers::faux::FauxResponse};
+use pi_ai::{ContentBlock, Message, UserContent, UserMessage, providers::faux::FauxResponse};
 use pi_coding_agent::agent_session::{PromptDisposition, PromptOptions, StreamingBehavior};
 use std::{
     sync::{Arc, Mutex},
@@ -61,13 +61,21 @@ async fn failed_queue_save_prevents_delivery_and_prepared_restore_does_not_start
     let session = h.session.clone();
     let running = tokio::spawn(async move { session.prompt("start", vec![]).await });
     wait_until(|| !h.requests().is_empty()).await;
+    let image = "AQID".to_owned();
+    let source = image.as_ptr() as usize;
     let error = h
         .session
         .prompt_with(
             "do not enqueue",
             PromptOptions {
+                images: vec![ContentBlock::Image { data: image.into(), mime_type: "image/png".into() }],
                 streaming_behavior: Some(StreamingBehavior::FollowUp),
-                queued_input: Some(Arc::new(|_, _| anyhow::bail!("fixture save failed"))),
+                queued_input: Some(Arc::new(move |user, _| {
+                    let UserContent::Blocks(blocks) = &user.content else { panic!("expected image blocks") };
+                    let ContentBlock::Image { data, .. } = &blocks[1] else { panic!("expected queued image") };
+                    assert_eq!(data.as_ptr() as usize, source);
+                    anyhow::bail!("fixture save failed")
+                })),
                 ..Default::default()
             },
         )

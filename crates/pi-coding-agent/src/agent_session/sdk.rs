@@ -187,12 +187,16 @@ fn choose_thinking_level(
 pub async fn create_agent_session(options: CreateAgentSessionOptions) -> anyhow::Result<CreateAgentSessionResult> {
     let services = options.services.clone();
     let settings = services.settings.clone();
-    let existing = options.session_manager.build_session_context();
-    let has_existing = !existing.messages.is_empty();
+    let manager = &options.session_manager;
+    let existing = (!manager.has_paged_history()).then(|| manager.build_session_context());
+    let (has_existing, restored) = match &existing {
+        Some(context) => (!context.messages.is_empty(), context.thinking_level),
+        None => (manager.has_context_messages(), manager.context_settings().1),
+    };
     let has_thinking_entry =
         options.session_manager.get_branch(None).iter().any(|entry| entry.kind() == "thinking_level_change");
     let (model, model_fallback_message) = choose_model(&options, has_existing);
-    let restored = existing.thinking_level.filter(|_| has_thinking_entry);
+    let restored = restored.filter(|_| has_thinking_entry);
     let thinking = choose_thinking_level(&options, model.as_ref(), has_existing, restored);
     let (active, selection) = select_tools(&options)?;
     let (selection_uses_defaults, default_modifiers) =
@@ -210,12 +214,16 @@ pub async fn create_agent_session(options: CreateAgentSessionOptions) -> anyhow:
         session_manager.append_thinking_level_change(thinking)?;
     }
 
-    let agent = Agent::new(model.clone().unwrap_or_default());
-    agent.update_state(|state| {
-        state.system_prompt = None;
-        state.thinking_level = thinking;
-        state.messages = existing.messages;
-    });
+    let agent_model = model.clone().unwrap_or_default();
+    let agent = match existing {
+        Some(context) => {
+            let agent = Agent::new(agent_model);
+            agent.replace_messages(context.messages);
+            agent
+        }
+        None => Agent::with_restored_messages(agent_model, session_manager.restored_messages()),
+    };
+    agent.set_thinking_level(thinking);
     agent.set_queue_modes(settings.steering_mode(), settings.follow_up_mode());
     let has_custom_stream = options.stream_fn.is_some();
     let request_hooks = super::RequestHooksSlot::default();

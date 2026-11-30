@@ -99,7 +99,7 @@ fn block_to_llm_content(block: &ContentBlock) -> pi_ai::ContentBlock {
     match block {
         ContentBlock::Text { text, .. } => pi_ai::ContentBlock::text(text.clone()),
         ContentBlock::Image { data, mime_type, .. } => {
-            pi_ai::ContentBlock::Image { data: data.clone(), mime_type: mime_type.clone() }
+            pi_ai::ContentBlock::Image { data: data.clone().into(), mime_type: mime_type.clone() }
         }
         ContentBlock::Audio { mime_type, .. } => pi_ai::ContentBlock::text(format!("[audio {mime_type} omitted]")),
         ContentBlock::ResourceLink { uri, name, .. } => pi_ai::ContentBlock::text(format!("{name}: {uri}")),
@@ -110,7 +110,7 @@ fn block_to_llm_content(block: &ContentBlock) -> pi_ai::ContentBlock {
             let mime_type = resource.mime_type.as_deref();
             match (&resource.blob, mime_type) {
                 (Some(blob), Some(mime)) if mime.starts_with("image/") => {
-                    pi_ai::ContentBlock::Image { data: blob.clone(), mime_type: mime.into() }
+                    pi_ai::ContentBlock::Image { data: blob.clone().into(), mime_type: mime.into() }
                 }
                 _ => pi_ai::ContentBlock::text(format!(
                     "[binary resource {} ({}) omitted]",

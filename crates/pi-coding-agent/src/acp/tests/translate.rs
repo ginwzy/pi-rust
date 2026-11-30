@@ -76,7 +76,7 @@ fn images_become_pi_image_content() {
         {"type": "image", "mimeType": "image/png", "data": data, "uri": "img-1"},
     ])));
     assert_eq!(message, "see");
-    assert_eq!(images, vec![pi_ai::ContentBlock::Image { data, mime_type: "image/png".into() }]);
+    assert_eq!(images, vec![pi_ai::ContentBlock::Image { data: data.into(), mime_type: "image/png".into() }]);
 }
 
 #[test]

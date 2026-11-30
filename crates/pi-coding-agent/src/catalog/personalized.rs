@@ -11,10 +11,11 @@ use futures::future::BoxFuture;
 use pi_ai::Model;
 use pi_ai::auth::Credential;
 use pi_ai::model_lists::{AccountModelList, ModelListContext, Personalized, list_client};
+use pi_ai::models::CatalogEntry;
 
 use super::refresh::{DynamicCatalog, Persist, RefreshContext};
 use super::remote::{
-    DEFAULT_CATALOG_BASE_URL, REMOTE_CATALOG_REFRESH_INTERVAL_MS, is_newer, merge_models, read_catalog, remote_models,
+    DEFAULT_CATALOG_BASE_URL, REMOTE_CATALOG_REFRESH_INTERVAL_MS, is_newer, merge_entries, read_catalog, remote_models,
     request_catalog,
 };
 use super::store::ModelsStoreEntry;
@@ -29,13 +30,12 @@ fn is_overlay_entry(entry: &ModelsStoreEntry) -> bool {
     entry.last_modified.is_some() || entry.etag.is_some()
 }
 
-fn intern_models<'a>(base: &[Arc<Model>], models: impl IntoIterator<Item = Cow<'a, Model>>) -> Vec<Arc<Model>> {
-    let base: HashMap<_, _> =
-        base.iter().map(|model| ((model.id.as_str(), model.model_type.as_deref()), model)).collect();
+fn intern_models<'a>(base: &[CatalogEntry], models: impl IntoIterator<Item = Cow<'a, Model>>) -> Vec<Arc<Model>> {
+    let base: HashMap<_, _> = base.iter().map(|entry| ((entry.id(), entry.model_type()), entry)).collect();
     models
         .into_iter()
         .map(|model| match base.get(&(model.id.as_str(), model.model_type.as_deref())) {
-            Some(handle) if handle.as_ref() == model.as_ref() => Arc::clone(handle),
+            Some(entry) if entry.arc().as_ref() == model.as_ref() => entry.arc().clone(),
             _ => Arc::new(model.into_owned()),
         })
         .collect()
@@ -56,7 +56,7 @@ pub fn account_model_list(provider_id: &str) -> Option<(Personalize, Option<i64>
 
 pub struct PersonalizedCatalog {
     provider_id: String,
-    builtin: Vec<Arc<Model>>,
+    builtin: Vec<CatalogEntry>,
     personalize: Personalize,
     catalog_base_url: String,
     local_generated_at: Option<i64>,
@@ -64,12 +64,20 @@ pub struct PersonalizedCatalog {
     interval: Option<i64>,
     client: reqwest::Client,
     list_client: reqwest::Client,
-    personal: RwLock<Vec<Arc<Model>>>,
+    personal: RwLock<Vec<CatalogEntry>>,
 }
 
 impl PersonalizedCatalog {
     /// `builtin` holds the provider's bundled models.
     pub fn new(provider_id: impl Into<String>, builtin: Vec<Arc<Model>>, personalize: Personalize) -> Self {
+        Self::from_entries(provider_id, builtin.into_iter().map(CatalogEntry::from).collect(), personalize)
+    }
+
+    pub(super) fn from_entries(
+        provider_id: impl Into<String>,
+        builtin: Vec<CatalogEntry>,
+        personalize: Personalize,
+    ) -> Self {
         Self {
             provider_id: provider_id.into(),
             builtin,
@@ -119,11 +127,11 @@ impl PersonalizedCatalog {
     /// The saved list, or the bundled models while it is empty.
     pub fn models(&self) -> Vec<Model> {
         let personal = self.personal.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let models = if personal.is_empty() { self.builtin.as_slice() } else { personal.as_slice() };
-        models.iter().map(|m| (**m).clone()).collect()
+        let entries = if personal.is_empty() { &self.builtin } else { &personal };
+        entries.iter().map(|entry| (**entry.arc()).clone()).collect()
     }
 
-    fn set_personal(&self, models: Vec<Arc<Model>>) {
+    fn set_personal(&self, models: Vec<CatalogEntry>) {
         *self.personal.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = models;
     }
 
@@ -138,18 +146,23 @@ impl PersonalizedCatalog {
     /// The saved list. pi-rust's lists read an entry of the plain overlay as an overlay, and
     /// skip a list saved by another pi version, whose catalog differs, until a refresh replaces
     /// it. Upstream restores every entry as it is.
-    fn restore(&self, stored: Option<&ModelsStoreEntry>) -> Vec<Arc<Model>> {
+    fn restore(&self, stored: Option<&ModelsStoreEntry>) -> Vec<CatalogEntry> {
         let models = match stored {
             Some(entry) if self.interval.is_some() && is_overlay_entry(entry) => {
                 let remote = remote_models(Some(entry), self.local_generated_at);
                 let remote = intern_models(&self.builtin, remote.into_iter().map(Cow::Owned));
-                merge_models(self.builtin.clone(), &remote)
+                merge_entries(self.builtin.clone(), &remote)
             }
             Some(entry) if self.interval.is_some() && !is_this_version(entry) => Vec::new(),
-            Some(entry) => intern_models(&self.builtin, entry.models.iter().map(Cow::Borrowed)),
-            None => Vec::new(),
+            Some(entry) if !entry.models.is_empty() => {
+                intern_models(&self.builtin, entry.models.iter().map(Cow::Borrowed))
+                    .into_iter()
+                    .map(CatalogEntry::from)
+                    .collect()
+            }
+            _ => Vec::new(),
         };
-        models.into_iter().filter(|model| model.provider == self.provider_id).collect()
+        models.into_iter().filter(|entry| entry.provider() == self.provider_id).collect()
     }
 
     fn list_context(&self, context: &RefreshContext<'_>) -> ModelListContext {
@@ -176,6 +189,11 @@ impl DynamicCatalog for PersonalizedCatalog {
     }
 
     fn compose(&self, builtin: Vec<Arc<Model>>) -> Vec<Arc<Model>> {
+        let personal = self.personal.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if personal.is_empty() { builtin } else { personal.iter().map(|entry| entry.arc().clone()).collect() }
+    }
+
+    fn compose_entries(&self, builtin: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
         let personal = self.personal.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         if personal.is_empty() { builtin } else { personal.clone() }
     }
@@ -208,8 +226,8 @@ impl DynamicCatalog for PersonalizedCatalog {
             }
         }
         let remote = pi_ai::models::into_model_arcs(remote);
-        let shared = merge_models(self.builtin.clone(), &remote);
-        let catalog = shared.iter().map(|model| (**model).clone()).collect();
+        let shared = merge_entries(self.builtin.clone(), &remote);
+        let catalog = shared.iter().map(|entry| (**entry.arc()).clone()).collect();
         let personalized = (self.personalize)(catalog, self.list_context(context)).await.map_err(anyhow::Error::msg)?;
         if context.cancel.is_cancelled() {
             return Ok(());
@@ -226,7 +244,12 @@ impl DynamicCatalog for PersonalizedCatalog {
             Personalized::Unmatched(catalog) => (Persist::Unchanged, catalog),
         };
         if context.publisher.publish(persist).await {
-            self.set_personal(intern_models(&shared, models.into_iter().map(Cow::Owned)));
+            self.set_personal(
+                intern_models(&shared, models.into_iter().map(Cow::Owned))
+                    .into_iter()
+                    .map(CatalogEntry::from)
+                    .collect(),
+            );
         }
         Ok(())
     }

@@ -73,7 +73,8 @@ static SHARED: LazyLock<RwLock<Option<reqwest::Client>>> = LazyLock::new(|| RwLo
 static NO_REDIRECTS: LazyLock<RwLock<Option<reqwest::Client>>> = LazyLock::new(|| RwLock::new(None));
 /// Proxy-related variables of a scoped environment, as a cache key.
 type ProxyEnvKey = Vec<(String, String)>;
-static SCOPED: LazyLock<Mutex<HashMap<ProxyEnvKey, reqwest::Client>>> = LazyLock::new(Default::default);
+type ScopedClients = HashMap<(ProxyEnvKey, bool), reqwest::Client>;
+static SCOPED: LazyLock<Mutex<ScopedClients>> = LazyLock::new(Default::default);
 
 /// Replace the transport settings. Clients built afterwards use them.
 pub fn configure_http(settings: HttpSettings) {
@@ -112,19 +113,29 @@ const PROXY_KEYS: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_pro
 /// A pooled client for a request with provider-scoped `env`. Clients are cached per
 /// distinct proxy configuration so connections are reused across requests.
 pub fn client_for_env(env: &BTreeMap<String, String>) -> reqwest::Client {
-    let key: ProxyEnvKey = env
+    scoped_client(env, true)
+}
+
+pub(crate) fn no_redirect_client_for_env(env: &BTreeMap<String, String>) -> reqwest::Client {
+    scoped_client(env, false)
+}
+
+fn scoped_client(env: &BTreeMap<String, String>, redirects: bool) -> reqwest::Client {
+    let proxy: ProxyEnvKey = env
         .iter()
         .filter(|(name, _)| PROXY_KEYS.contains(&name.to_ascii_lowercase().as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    if key.is_empty() {
-        return shared_client();
+    if proxy.is_empty() {
+        return if redirects { shared_client() } else { no_redirect_client() };
     }
+    let key = (proxy, redirects);
     let mut cache = SCOPED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(client) = cache.get(&key) {
         return client.clone();
     }
-    let client = build_client(Arc::new(key.iter().cloned().collect()), Policy::default());
+    let policy = if redirects { Policy::default() } else { Policy::none() };
+    let client = build_client(Arc::new(key.0.iter().cloned().collect()), policy);
     cache.insert(key, client.clone());
     client
 }

@@ -16,7 +16,7 @@ pub struct ImageContent {
 
 impl From<ImageContent> for ContentBlock {
     fn from(image: ImageContent) -> Self {
-        ContentBlock::Image { data: image.data, mime_type: image.mime_type }
+        ContentBlock::Image { data: image.data.into(), mime_type: image.mime_type }
     }
 }
 

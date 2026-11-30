@@ -52,7 +52,7 @@ fn keeps_images_within_limits() {
     let png = encode_png(&gradient(2, 2)).unwrap();
     let result = resize_image(&png, "image/png", Some(&limits(100, 100, 1 << 20))).unwrap();
     assert!(!result.was_resized);
-    assert_eq!(result.data, b64(&png));
+    assert_eq!(result.data.as_str(), b64(&png));
     assert_eq!((result.original_width, result.width, result.height), (2, 2, 2));
     assert_eq!(format_dimension_note(&result), None);
 
@@ -180,7 +180,7 @@ fn process_image_converts_unsupported_formats() {
     let png = encode_png(&gradient(300, 10)).unwrap();
     let off = ProcessImageOptions { auto_resize: false, resize: None };
     let processed = process_image(&png, "image/png", &off).unwrap();
-    assert_eq!((processed.data, processed.hints.len()), (b64(&png), 0));
+    assert_eq!((processed.data.as_str(), processed.hints.len()), (b64(&png).as_str(), 0));
 
     let images = pi_ai::ModelImageInputLimits { resize: Some(limits(100, 100, 1 << 20)), ..Default::default() };
     let input_limits = pi_ai::ModelInputLimits { max_request_bytes: None, images: Some(images) };
@@ -194,15 +194,46 @@ fn process_image_converts_unsupported_formats() {
 }
 
 #[test]
+fn canonical_prompt_image_reuses_its_encoding_after_validation() {
+    let png = encode_png(&gradient(20, 10)).unwrap();
+    for auto_resize in [true, false] {
+        let options = ProcessImageOptions { auto_resize, resize: None };
+        let encoded: pi_ai::ImageData = b64(&png).into();
+        let allocation = encoded.as_ptr();
+        let actual = process_prompt_image(encoded.clone(), " IMAGE/PNG; encoding=base64", &options).unwrap();
+        assert_eq!(actual.data.as_ptr(), allocation);
+        assert_eq!(actual, process_image(&png, "image/png", &options).unwrap());
+    }
+    let options = ProcessImageOptions::default();
+    let encoded = b64(&png);
+    let lenient = format!("{}\n{}", &encoded[..4], &encoded[4..]).replace('+', "-").replace('/', "_");
+    assert_eq!(process_prompt_image(lenient.into(), "image/png", &options).unwrap().data.as_str(), encoded);
+    assert!(process_prompt_image(b64(&png[..png.len() / 2]).into(), "image/png", &options).is_err());
+
+    let resized = ProcessImageOptions { resize: Some(limits(5, 5, 1 << 20)), ..options };
+    assert_eq!(
+        process_prompt_image(encoded.clone().into(), "image/png", &resized),
+        process_image(&png, "image/png", &resized),
+    );
+    assert_eq!(
+        process_prompt_image(encoded.into(), "application/octet-stream", &options),
+        process_image(&png, "application/octet-stream", &options),
+    );
+}
+
+#[test]
 fn tool_result_images_are_normalized_once() {
-    let small = ContentBlock::Image { data: b64(&encode_png(&gradient(2, 2)).unwrap()), mime_type: "image/png".into() };
+    let small =
+        ContentBlock::Image { data: b64(&encode_png(&gradient(2, 2)).unwrap()).into(), mime_type: "image/png".into() };
     let options = ProcessImageOptions::default();
     assert_eq!(normalize_tool_result_images(&[ContentBlock::text("x"), small.clone()], &options), None);
     let broken = ContentBlock::Image { data: "AAAA".into(), mime_type: "image/png".into() };
     assert_eq!(normalize_tool_result_images(&[broken], &options), None);
 
-    let large =
-        ContentBlock::Image { data: b64(&encode_png(&gradient(2400, 12)).unwrap()), mime_type: "image/png".into() };
+    let large = ContentBlock::Image {
+        data: b64(&encode_png(&gradient(2400, 12)).unwrap()).into(),
+        mime_type: "image/png".into(),
+    };
     let normalized =
         normalize_tool_result_images(&[ContentBlock::text("shot"), large, small.clone()], &options).unwrap();
     assert_eq!(normalized.len(), 4);

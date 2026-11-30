@@ -30,7 +30,7 @@ pub(crate) struct SendConfig {
 
 /// POST `request` with retries, proxies, and cancellation from `options`.
 pub(crate) async fn send(
-    request: &HttpRequest,
+    request: HttpRequest,
     model: &Model,
     options: &StreamOptions,
     config: &SendConfig,
@@ -115,7 +115,7 @@ pub(crate) fn spawn_builder_stream<H: SseHandler>(
         request.body = wire(crate::request::apply_payload_hook(payload, options.on_payload.as_ref(), &model).await);
         let mut builder = MessageBuilder::new(&model, sender);
         let drive = async {
-            let response = send(&request, &model, &options, &config).await.map_err(format)?;
+            let response = send(request, &model, &options, &config).await.map_err(format)?;
             handler.start(&mut builder);
             builder.start();
             let mut events = std::pin::pin!(hooked_events(response, &model, &options));

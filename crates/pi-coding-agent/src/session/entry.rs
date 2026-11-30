@@ -1,5 +1,10 @@
 //! Immutable session lines with one authoritative body and ordered JSON serialization.
 
+mod metadata;
+mod paged;
+
+use self::metadata::Metadata;
+pub use self::paged::{PagedHistory, ParsedLine};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use std::sync::{Arc, OnceLock, Weak};
@@ -231,19 +236,28 @@ impl WeakEntry {
 
 #[derive(Debug)]
 pub(super) struct StoredEntry {
-    kind: String,
-    id: String,
-    parent_id: Option<String>,
-    timestamp: String,
+    metadata: Metadata,
     body: Body,
     encoded_bytes: OnceLock<usize>,
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum Body {
-    Native(EntryData),
+    Native(Box<EntryData>),
     OrderedRaw(Box<RawValue>),
+    Paged(paged::Body),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Custom<'a, T: ?Sized> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    custom_type: &'a str,
+    data: &'a T,
+    id: &'a str,
+    parent_id: Option<&'a str>,
+    timestamp: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -270,30 +284,79 @@ fn string_field(raw: &FileEntry, key: &str) -> Option<String> {
 impl Entry {
     pub fn from_raw(raw: FileEntry) -> Self {
         let compact = to_raw_value(&raw).expect("serialize entry object");
-        Self::candidate(compact.get()).unwrap_or_else(|| Self::ordered_raw(&raw, compact))
+        Self::candidate(compact.get()).map(|(entry, _)| entry).unwrap_or_else(|| Self::ordered_raw(&raw, compact))
     }
 
     pub fn from_json_line(line: &str) -> serde_json::Result<Self> {
-        if let Some(entry) = Self::candidate(line) {
-            return Ok(entry);
-        }
-        let raw: FileEntry = serde_json::from_str(line)?;
-        let compact = to_raw_value(&raw)?;
-        Ok(Self::ordered_raw(&raw, compact))
+        Ok(ParsedLine::parse(line)?.into_entry())
     }
 
     fn ordered_raw(raw: &FileEntry, compact: Box<RawValue>) -> Self {
+        let field = |key: &str| raw.get(key).and_then(Value::as_str);
+        Self::from_ordered_raw(
+            Metadata::new(
+                field("type").unwrap_or_default(),
+                field("id").unwrap_or_default(),
+                field("parentId"),
+                field("timestamp").unwrap_or_default(),
+            ),
+            compact,
+        )
+    }
+
+    fn from_ordered_raw(metadata: Metadata, compact: Box<RawValue>) -> Self {
         Self(Arc::new(StoredEntry {
-            id: string_field(raw, "id").unwrap_or_default(),
-            parent_id: string_field(raw, "parentId"),
-            timestamp: string_field(raw, "timestamp").unwrap_or_default(),
-            kind: string_field(raw, "type").unwrap_or_default(),
+            metadata,
             encoded_bytes: OnceLock::from(compact.get().len()),
             body: Body::OrderedRaw(compact),
         }))
     }
 
-    fn candidate(line: &str) -> Option<Self> {
+    pub(super) fn custom_with_data<T: Serialize + ?Sized>(
+        custom_type: &str,
+        id: &str,
+        parent_id: Option<&str>,
+        timestamp: &str,
+        data: &T,
+    ) -> serde_json::Result<Self> {
+        let kind = "custom";
+        let compact = to_raw_value(&Custom { kind, custom_type, data, id, parent_id, timestamp })?;
+        Ok(Self::from_ordered_raw(Metadata::new(kind, id, parent_id, timestamp), compact))
+    }
+
+    pub(super) fn paged_custom<T: Serialize + ?Sized>(
+        custom_type: &str,
+        id: &str,
+        parent_id: Option<&str>,
+        timestamp: &str,
+        data: &T,
+        map: super::MapPages,
+    ) -> io::Result<Self> {
+        let kind = "custom";
+        let line = super::pages::Pages::serialize(&Custom { kind, custom_type, data, id, parent_id, timestamp }, map)?;
+        Ok(Self(Arc::new(StoredEntry {
+            metadata: Metadata::new(kind, id, parent_id, timestamp),
+            encoded_bytes: OnceLock::from(line.len()),
+            body: Body::Paged(paged::Body {
+                line,
+                role: None,
+                typed_message: false,
+                share_tool_images: false,
+                message: None,
+            }),
+        })))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn ordered_bytes(&self) -> io::Result<Option<&[u8]>> {
+        match &self.0.body {
+            Body::OrderedRaw(raw) => Ok(Some(raw.get().as_bytes())),
+            Body::Paged(body) => body.line.bytes().map(Some),
+            Body::Native(_) => Ok(None),
+        }
+    }
+
+    fn candidate(line: &str) -> Option<(Self, Option<&RawValue>)> {
         let envelope: Envelope<'_> = serde_json::from_str(line).ok()?;
         let data = match envelope.kind.as_ref() {
             "message" => EntryData::Message(Message::from_json(envelope.message?.get()).ok()?),
@@ -313,23 +376,18 @@ impl Entry {
         if !exact_match(line.as_bytes(), &wire) {
             return None;
         }
-        Some(Self(Arc::new(StoredEntry {
-            kind: envelope.kind.into_owned(),
-            id: envelope.id.into_owned(),
-            parent_id: envelope.parent_id.map(Cow::into_owned),
-            timestamp: envelope.timestamp.into_owned(),
-            body: Body::Native(data),
+        let entry = Self(Arc::new(StoredEntry {
+            metadata: Metadata::new(wire.kind, wire.id, wire.parent_id, wire.timestamp),
+            body: Body::Native(Box::new(data)),
             encoded_bytes: OnceLock::from(line.len()),
-        })))
+        }));
+        Some((entry, envelope.message))
     }
 
     pub(super) fn native(kind: &str, id: String, parent_id: Option<&str>, timestamp: String, data: EntryData) -> Self {
         Self(Arc::new(StoredEntry {
-            kind: kind.into(),
-            id,
-            parent_id: parent_id.map(str::to_owned),
-            timestamp,
-            body: Body::Native(data),
+            metadata: Metadata::new(kind, &id, parent_id, &timestamp),
+            body: Body::Native(Box::new(data)),
             encoded_bytes: OnceLock::new(),
         }))
     }
@@ -344,26 +402,26 @@ impl Entry {
 
     /// The entry `type`, such as `message` or `compaction`.
     pub fn kind(&self) -> &str {
-        &self.0.kind
+        self.0.metadata.kind()
     }
 
     pub fn id(&self) -> &str {
-        &self.0.id
+        self.0.metadata.id()
     }
 
     pub fn parent_id(&self) -> Option<&str> {
-        self.0.parent_id.as_deref()
+        self.0.metadata.parent()
     }
 
     /// ISO 8601 entry timestamp.
     pub fn timestamp(&self) -> &str {
-        &self.0.timestamp
+        self.0.metadata.timestamp()
     }
 
     pub fn data(&self) -> Cow<'_, EntryData> {
         match &self.0.body {
             Body::Native(data) => Cow::Borrowed(data),
-            Body::OrderedRaw(raw) => {
+            Body::OrderedRaw(_) | Body::Paged(_) => {
                 let data = if self.kind() == "message" {
                     #[cfg(test)]
                     tests::note_decode(self.id());
@@ -375,6 +433,7 @@ impl Entry {
                         })
                         .map_or(EntryData::Other, EntryData::Message)
                 } else {
+                    let raw = self.ordered_json().expect("stored JSON body");
                     parse_data(self.kind(), &serde_json::from_str(raw.get()).expect("stored object"))
                 };
                 Cow::Owned(data)
@@ -386,23 +445,36 @@ impl Entry {
         match &self.0.body {
             Body::OrderedRaw(raw) => Some(raw),
             Body::Native(_) => None,
+            Body::Paged(body) => Some(body.raw().expect("sealed immutable JSON body")),
+        }
+    }
+
+    pub fn is_paged(&self) -> bool {
+        matches!(self.0.body, Body::Paged(_))
+    }
+
+    pub fn has_stored_message(&self) -> bool {
+        match &self.0.body {
+            Body::Native(_) => self.native_message().is_some(),
+            Body::Paged(body) => body.message.is_some(),
+            Body::OrderedRaw(_) => self.raw_message().is_some(),
         }
     }
 
     pub fn raw_message(&self) -> Option<&RawValue> {
-        #[derive(Deserialize)]
-        struct Fields<'a> {
-            #[serde(borrow)]
-            message: Option<&'a RawValue>,
+        if let Body::Paged(body) = &self.0.body {
+            return body.message().expect("sealed immutable message");
         }
-        serde_json::from_str::<Fields<'_>>(self.ordered_json()?.get()).ok()?.message
+        raw_message(self.ordered_json()?.get()).ok()?
     }
 
     pub fn custom(&self) -> Option<(Cow<'_, str>, Option<&RawValue>)> {
         if self.kind() != "custom" {
             return None;
         }
-        if let Body::Native(EntryData::Custom { custom_type, .. }) = &self.0.body {
+        if let Body::Native(data) = &self.0.body
+            && let EntryData::Custom { custom_type, .. } = data.as_ref()
+        {
             return Some((Cow::Borrowed(custom_type), None));
         }
         #[derive(Deserialize)]
@@ -427,10 +499,9 @@ impl Entry {
     }
 
     pub fn native_message(&self) -> Option<&Message> {
-        match &self.0.body {
-            Body::Native(EntryData::Message(message)) => Some(message),
-            _ => None,
-        }
+        let Body::Native(data) = &self.0.body else { return None };
+        let EntryData::Message(message) = data.as_ref() else { return None };
+        Some(message)
     }
 
     pub fn matches_message(&self, message: &Message) -> bool {
@@ -463,6 +534,17 @@ impl Entry {
         }
     }
 
+    pub(super) fn execution_message(&self) -> Option<Message> {
+        if let Body::Paged(body) = &self.0.body
+            && let Some(message) = body.execution_message().expect("verified execution message")
+        {
+            #[cfg(test)]
+            tests::note_decode(self.id());
+            return Some(message);
+        }
+        self.message().map(Cow::into_owned)
+    }
+
     pub fn compaction(&self) -> Option<Cow<'_, CompactionEntry>> {
         if self.kind() != "compaction" {
             return None;
@@ -492,12 +574,10 @@ impl Entry {
         if let Some(message) = self.native_message() {
             return Some(Cow::Borrowed(message.role()));
         }
-        #[derive(Deserialize)]
-        struct Role<'a> {
-            #[serde(borrow)]
-            role: Cow<'a, str>,
+        if let Body::Paged(body) = &self.0.body {
+            return body.role.as_deref().map(Cow::Borrowed);
         }
-        Some(serde_json::from_str::<Role<'_>>(self.raw_message()?.get()).ok()?.role)
+        raw_role(self.raw_message()?)
     }
 
     pub(super) fn assistant_model(&self) -> Option<(String, String)> {
@@ -507,6 +587,9 @@ impl Entry {
         if let Some(message) = self.native_message() {
             let Message::Assistant(assistant) = message else { return None };
             return Some((assistant.provider.clone(), assistant.model.clone()));
+        }
+        if self.is_paged() && !self.is_message_role("assistant") {
+            return None;
         }
         #[derive(Deserialize)]
         struct Model<'a> {
@@ -523,6 +606,34 @@ impl Entry {
 
     pub fn is_message_role(&self, role: &str) -> bool {
         self.message_role().as_deref() == Some(role)
+    }
+
+    pub(super) fn has_context_message(&self) -> bool {
+        match &self.0.body {
+            Body::Paged(body) => body.typed_message || self.message().is_some(),
+            _ => self.message_role().is_some(),
+        }
+    }
+
+    pub(crate) fn assistant_selection(&self) -> Option<(String, String, String)> {
+        if !self.is_message_role("assistant") {
+            return None;
+        }
+        if let Body::Paged(body) = &self.0.body
+            && body.typed_message
+        {
+            #[derive(Deserialize)]
+            struct Selection {
+                provider: String,
+                model: String,
+                api: String,
+            }
+            let fields: Selection = serde_json::from_str(self.raw_message()?.get()).ok()?;
+            return Some((fields.provider, fields.model, fields.api));
+        }
+        let message = self.message()?;
+        let Message::Assistant(assistant) = message.as_ref() else { return None };
+        Some((assistant.provider.clone(), assistant.model.clone(), assistant.api.clone()))
     }
 
     /// A copy with `key` set (or removed for `None`), keeping its position in the object.
@@ -549,7 +660,13 @@ impl Entry {
             if self.parent_id() == parent_id {
                 return self.clone();
             }
-            return Self::native(self.kind(), self.id().into(), parent_id, self.timestamp().into(), data.clone());
+            return Self::native(
+                self.kind(),
+                self.id().into(),
+                parent_id,
+                self.timestamp().into(),
+                data.as_ref().clone(),
+            );
         }
         self.with_field("parentId", Some(parent_id.map_or(Value::Null, |id| Value::String(id.into()))))
     }
@@ -583,8 +700,27 @@ impl Entry {
         match &self.0.body {
             Body::OrderedRaw(raw) => writer.write_all(raw.get().as_bytes()),
             Body::Native(_) => serde_json::to_writer(writer, self).map_err(io::Error::from),
+            Body::Paged(body) => body.line.write_to(writer),
         }
     }
+}
+
+fn raw_message(line: &str) -> serde_json::Result<Option<&RawValue>> {
+    #[derive(Deserialize)]
+    struct Fields<'a> {
+        #[serde(borrow)]
+        message: Option<&'a RawValue>,
+    }
+    Ok(serde_json::from_str::<Fields<'_>>(line)?.message)
+}
+
+fn raw_role(message: &RawValue) -> Option<Cow<'_, str>> {
+    #[derive(Deserialize)]
+    struct Role<'a> {
+        #[serde(borrow)]
+        role: Cow<'a, str>,
+    }
+    Some(serde_json::from_str::<Role<'_>>(message.get()).ok()?.role)
 }
 
 impl PartialEq for Entry {
@@ -600,6 +736,7 @@ impl Serialize for Entry {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.0.body {
             Body::OrderedRaw(raw) => raw.serialize(serializer),
+            Body::Paged(body) => body.raw().map_err(serde::ser::Error::custom)?.serialize(serializer),
             Body::Native(data) => Native {
                 kind: self.kind(),
                 id: self.id(),
@@ -873,6 +1010,92 @@ mod tests {
         let changed = compaction.with_field("firstKeptEntryId", Some(json!("b")));
         assert!(!compaction.ptr_eq(&changed));
         assert_eq!(changed.compaction().unwrap().first_kept_entry_id, "b");
+    }
+
+    #[test]
+    fn metadata_keeps_utf8_boundaries_empty_parents_and_ordered_fields() {
+        use std::io::Read;
+
+        let lines = [
+            (
+                r#"{"type":"session_info","id":"名🦀","parentId":"","timestamp":"时刻","name":"正文"}"#,
+                "session_info",
+                "名🦀",
+                Some(""),
+                "时刻",
+            ),
+            (
+                r#"{"id":"Ω","type":"未来","timestamp":"一","extra":null,"parentId":"父🦀"}"#,
+                "未来",
+                "Ω",
+                Some("父🦀"),
+                "一",
+            ),
+            (r#"{"type":"未来","id":"","parentId":null}"#, "未来", "", None, ""),
+            (r#"{"type":"","unknown":1,"id":"終"}"#, "", "終", None, ""),
+        ];
+        let mut pages = PagedHistory::default();
+        let mut ordinary = Vec::new();
+        for (line, ..) in lines {
+            pages.push_line(ParsedLine::parse(line).unwrap()).unwrap();
+            ordinary.push(Entry::from_json_line(line).unwrap());
+        }
+        let paged = pages
+            .seal(|mut file| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(Box::new(bytes))
+            })
+            .unwrap();
+        assert!(ordinary[0].ordered_json().is_none());
+        for entries in [ordinary, paged] {
+            for (entry, (line, kind, id, parent, timestamp)) in entries.iter().zip(lines) {
+                assert_eq!(
+                    (entry.kind(), entry.id(), entry.parent_id(), entry.timestamp()),
+                    (kind, id, parent, timestamp)
+                );
+                assert_eq!(entry.to_json_line(), line);
+                assert_eq!(entry.encoded_bytes(), line.len());
+            }
+        }
+    }
+
+    #[test]
+    fn paged_lines_reuse_only_exhaustive_matches_and_keep_compact_message_extents() {
+        use std::io::Read;
+
+        let message = r#"{"role":"user","content":"hello","timestamp":1}"#;
+        let native = format!(r#"{{"type":"message","id":"user","parentId":null,"timestamp":"t","message":{message}}}"#);
+        let opaque = r#"{"id":"ext","type":"future","message":false,"value":1.0}"#;
+        let empty = r#"{"id":"nil","type":"future","message":null}"#;
+        let cases = [
+            (native.clone(), true, native.as_str(), Some(message)),
+            (format!(" {native} "), false, native.as_str(), Some(message)),
+            (native.replace("hello", r"h\u0065llo"), false, native.as_str(), Some(message)),
+            (opaque.replace("false", "true, \"message\":false").replace("1.0", "1e0"), false, opaque, Some("false")),
+            (empty.to_owned(), false, empty, None),
+        ];
+        let mut pages = PagedHistory::default();
+        for (source, exact, expected, message) in &cases {
+            let parsed = ParsedLine::parse(source).unwrap();
+            assert_eq!(parsed.is_exact(), *exact);
+            assert_eq!(parsed.entry().to_json_line(), *expected);
+            assert_eq!(parsed.entry().has_stored_message(), message.is_some());
+            pages.push_line(parsed).unwrap();
+        }
+        let entries = pages
+            .seal(|mut file| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(Box::new(bytes))
+            })
+            .unwrap();
+        for (entry, (_, _, expected, message)) in entries.iter().zip(cases) {
+            assert_eq!(entry.to_json_line(), expected);
+            assert_eq!(entry.encoded_bytes(), expected.len());
+            assert_eq!(entry.has_stored_message(), message.is_some());
+            assert_eq!(entry.raw_message().map(RawValue::get), message);
+        }
     }
 
     #[test]
